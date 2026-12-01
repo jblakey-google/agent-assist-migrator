@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+.coverage
+htmlcov/
+*.bundle/
+bundles/
+mapping.json
+*.secret.json
+id_map.json
+.env
+.DS_Store

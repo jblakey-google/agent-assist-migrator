@@ -1,0 +1,579 @@
+"""Reference discovery, rewriting, secret expansion, and preflight checks."""
+
+from __future__ import annotations
+
+import copy
+import os
+import re
+from typing import Any, Optional
+
+from agent_assist_migrator.models import (
+    BundleWarning,
+    ConfigBundle,
+    ExternalReference,
+    MappingConfig,
+)
+
+# Fields returned by Dialogflow/CES GET endpoints that must not be sent on
+# CREATE or PATCH (output-only or server-managed).
+READ_ONLY_FIELDS: frozenset[str] = frozenset({
+    "name",
+    "createTime",
+    "updateTime",
+    "create_time",
+    "update_time",
+    "satisfiesPzs",
+    "satisfiesPzi",
+    "duplicateCheckResult",
+    "state",
+    "latestReloadStatus",
+    "etag",
+})
+
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+_RESOURCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "ces_tool",
+        re.compile(r"^projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)"
+                   r"/apps/(?P<app>[^/]+)/tools/[^/]+$"),
+    ),
+    (
+        "ces_toolset",
+        re.compile(r"^projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)"
+                   r"/apps/(?P<app>[^/]+)/toolsets/[^/]+$"),
+    ),
+    (
+        "ces_app",
+        re.compile(r"^projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)"
+                   r"/apps/[^/]+$"),
+    ),
+    (
+        "datastore",
+        re.compile(r"^projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)"
+                   r"/collections/[^/]+/dataStores/[^/]+$"),
+    ),
+    (
+        "cx_agent",
+        re.compile(r"^projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)"
+                   r"/agents/[^/]+$"),
+    ),
+    (
+        "service_directory",
+        re.compile(r"^projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)"
+                   r"/namespaces/[^/]+/services/[^/]+$"),
+    ),
+    (
+        "security_settings",
+        re.compile(
+            r"^projects/(?P<project>[^/]+)(?:/locations/(?P<location>[^/]+))?"
+            r"/securitySettings/[^/]+$"),
+    ),
+    (
+        "pubsub_topic",
+        re.compile(r"^projects/(?P<project>[^/]+)/topics/[^/]+$"),
+    ),
+    (
+        "gcs_uri",
+        re.compile(r"^gs://[^/]+(?:/.*)?$"),
+    ),
+)
+
+_INTERNAL_DF_RE = re.compile(
+    r"^projects/[^/]+/locations/[^/]+/"
+    r"(?:conversationProfiles|companionAgents|companionAgentWorkflows|"
+    r"generators|tools|knowledgeBases)/")
+
+
+def expand_env_vars(value: str) -> str:
+    """Expands ``${VAR_NAME}`` placeholders using ``os.environ``.
+
+    Args:
+        value: Input string that may contain ``${VAR}`` placeholders.
+
+    Returns:
+        Expanded string; unset placeholders are left untouched.
+    """
+    return _ENV_VAR_RE.sub(lambda m: os.environ.get(m.group(1), m.group(0)),
+                           value)
+
+
+def get_display_name(resource: dict[str, Any]) -> str:
+    """Returns the best human-readable label for a resource dict."""
+    for key in ("displayName", "display_name", "toolKey", "description"):
+        val = resource.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    name = resource.get("name", "")
+    if isinstance(name, str) and name:
+        return name.split("/")[-1]
+    return "<unnamed>"
+
+
+def get_resource_id(resource: dict[str, Any]) -> str:
+    """Extracts the trailing ID segment from ``resource['name']``."""
+    name = resource.get("name", "")
+    if isinstance(name, str) and name:
+        return name.split("/")[-1]
+    return ""
+
+
+def get_resource_location(resource_name: str) -> Optional[str]:
+    """Extracts ``{location}`` from ``projects/{p}/locations/{l}/...``."""
+    match = re.match(r"^projects/[^/]+/locations/([^/]+)(?:/|$)", resource_name)
+    return match.group(1) if match else None
+
+
+def extract_ces_app_names(obj: Any) -> list[str]:
+    """Finds unique CES app resource names referenced inside any JSON tree."""
+    found: set[str] = set()
+    ces_re = re.compile(r"(projects/[^/]+/locations/[^/]+/apps/[^/]+)(?:/|$)")
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            m = ces_re.match(node)
+            if m:
+                found.add(m.group(1))
+        elif isinstance(node, dict):
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(obj)
+    return sorted(found)
+
+
+def _walk_strings(node: Any, path: str = "") -> list[tuple[str, str]]:
+    """Yields ``(json_path, string_value)`` pairs from nested dict/list."""
+    results: list[tuple[str, str]] = []
+    if isinstance(node, str):
+        results.append((path, node))
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            sub_path = f"{path}.{k}" if path else k
+            results.extend(_walk_strings(v, sub_path))
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            results.extend(_walk_strings(item, f"{path}[{idx}]"))
+    return results
+
+
+def extract_external_references(
+    bundle: ConfigBundle,
+    target_project: Optional[str] = None,
+    target_location: Optional[str] = None,
+) -> list[ExternalReference]:
+    """Scans all resources in a bundle for external GCP resource references.
+
+    Args:
+        bundle: Exported configuration bundle.
+        target_project: Optional target project used to compute
+            ``suggested_target``.
+        target_location: Optional target location used to compute
+            ``suggested_target``.
+
+    Returns:
+        Deduplicated list of ``ExternalReference`` entries sorted by kind/name.
+    """
+    src_project = bundle.manifest.source_project
+    src_location = bundle.manifest.source_location
+    bundled_ces_apps = {
+        app.get("name", "") for app in bundle.ces_apps if app.get("name")
+    }
+
+    all_resources: list[dict[str, Any]] = [
+        *bundle.profiles,
+        *bundle.companion_agents,
+        *bundle.workflows,
+        *bundle.generators,
+        *bundle.tools,
+        *(kb.knowledge_base for kb in bundle.knowledge_bases),
+        *(doc for kb in bundle.knowledge_bases for doc in kb.documents),
+    ]
+
+    seen: set[tuple[str, str, str]] = set()
+    refs: list[ExternalReference] = []
+
+    for res in all_resources:
+        owner = res.get("name") or get_display_name(res)
+        for field_path, val in _walk_strings(res):
+            if field_path == "name" or _INTERNAL_DF_RE.match(val):
+                continue
+            for kind, pattern in _RESOURCE_PATTERNS:
+                if pattern.match(val):
+                    if kind == "ces_app" and val in bundled_ces_apps:
+                        continue
+                    key = (kind, val, owner)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    suggested = None
+                    if target_project:
+                        suggested = rewrite_reference_string(
+                            val,
+                            src_project=src_project,
+                            src_location=src_location,
+                            dst_project=target_project,
+                            dst_location=target_location or src_location,
+                        )
+                    refs.append(
+                        ExternalReference(
+                            kind=kind,
+                            source_name=val,
+                            referenced_by=owner,
+                            suggested_target=suggested,
+                        ))
+                    break
+
+    refs.sort(key=lambda r: (r.kind, r.source_name, r.referenced_by))
+    return refs
+
+
+def rewrite_reference_string(
+    value: str,
+    src_project: str,
+    src_location: str,
+    dst_project: str,
+    dst_location: str,
+    id_map: Optional[dict[str, str]] = None,
+    mapping: Optional[MappingConfig] = None,
+) -> str:
+    """Rewrites a single string value across projects/locations and ID maps.
+
+    Precedence:
+    1. Exact match in ``mapping.resource_map``
+    2. Exact match in runtime ``id_map`` (previously imported resources)
+    3. Prefix match in ``mapping.ces_app_map``
+    4. Exact ``projects/{src_project}/locations/{src_location}/...`` rewrite
+    5. Project-only ``projects/{src_project}/...`` rewrite (topics, global refs)
+    6. ``mapping.string_replacements`` substring substitutions
+    """
+    if mapping and value in mapping.resource_map:
+        return expand_env_vars(mapping.resource_map[value])
+
+    if id_map and value in id_map:
+        return id_map[value]
+
+    if mapping:
+        for src_app, dst_app in mapping.ces_app_map.items():
+            if value == src_app or value.startswith(f"{src_app}/"):
+                suffix = value[len(src_app):]
+                return f"{expand_env_vars(dst_app)}{suffix}"
+
+    out = value
+    if src_project and dst_project:
+        src_loc_prefix = f"projects/{src_project}/locations/{src_location}/"
+        dst_loc_prefix = f"projects/{dst_project}/locations/{dst_location}/"
+        if src_loc_prefix in out:
+            out = out.replace(src_loc_prefix, dst_loc_prefix)
+
+        src_proj_prefix = f"projects/{src_project}/"
+        dst_proj_prefix = f"projects/{dst_project}/"
+        if src_proj_prefix in out:
+            out = out.replace(src_proj_prefix, dst_proj_prefix)
+
+    if mapping:
+        for old_str, new_str in mapping.string_replacements.items():
+            if old_str in out:
+                out = out.replace(old_str, expand_env_vars(new_str))
+
+    return out
+
+
+def strip_read_only_fields(obj: Any) -> Any:
+    """Recursively strips output-only fields from a resource dict."""
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in READ_ONLY_FIELDS:
+                continue
+            cleaned[k] = strip_read_only_fields(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [strip_read_only_fields(item) for item in obj]
+    return obj
+
+
+def _set_dot_path(root: dict[str, Any], dot_path: str, value: Any) -> None:
+    """Sets a nested dictionary key using dot-separated path notation."""
+    parts = [p for p in dot_path.split(".") if p]
+    if not parts:
+        return
+    cur = root
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+
+
+def rewrite_resource_payload(
+    resource: dict[str, Any],
+    src_project: str,
+    src_location: str,
+    dst_project: str,
+    dst_location: str,
+    id_map: Optional[dict[str, str]] = None,
+    mapping: Optional[MappingConfig] = None,
+    strip_readonly: bool = True,
+) -> dict[str, Any]:
+    """Rewrites all references inside a resource and strips output-only fields.
+
+    Args:
+        resource: Original exported resource dictionary.
+        src_project: Source GCP project ID.
+        src_location: Source GCP location.
+        dst_project: Target GCP project ID.
+        dst_location: Target GCP location.
+        id_map: Runtime map of ``source_resource_name -> target_resource_name``.
+        mapping: User-provided environment mapping overrides.
+        strip_readonly: Whether to strip output-only fields (``name``,
+            ``createTime``, etc.).
+
+    Returns:
+        New rewritten resource dictionary ready for target API calls.
+    """
+    source_name = resource.get("name", "")
+    cloned = copy.deepcopy(resource)
+
+    def _rewrite_node(node: Any) -> Any:
+        if isinstance(node, str):
+            return rewrite_reference_string(
+                node,
+                src_project=src_project,
+                src_location=src_location,
+                dst_project=dst_project,
+                dst_location=dst_location,
+                id_map=id_map,
+                mapping=mapping,
+            )
+        if isinstance(node, dict):
+            return {k: _rewrite_node(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_rewrite_node(item) for item in node]
+        return node
+
+    rewritten: dict[str, Any] = _rewrite_node(cloned)
+
+    if mapping and source_name in mapping.secret_overrides:
+        for dot_path, raw_val in mapping.secret_overrides[source_name].items():
+            expanded = (expand_env_vars(raw_val)
+                        if isinstance(raw_val, str) else raw_val)
+            _set_dot_path(rewritten, dot_path, expanded)
+
+    if strip_readonly:
+        rewritten = strip_read_only_fields(rewritten)
+
+    return rewritten
+
+
+def compute_update_mask(payload: dict[str, Any]) -> list[str]:
+    """Computes a sorted Google FieldMask list from top-level mutable keys."""
+    return sorted(k for k in payload.keys() if k not in READ_ONLY_FIELDS)
+
+
+def detect_preflight_warnings(
+    bundle: ConfigBundle,
+    target_project: str,
+    target_location: str,
+    mapping: Optional[MappingConfig] = None,
+) -> list[BundleWarning]:
+    """Inspects a bundle for redacted secrets, region mismatches, and gaps.
+
+    Args:
+        bundle: Bundle being planned/imported.
+        target_project: Destination GCP project ID.
+        target_location: Destination GCP location.
+        mapping: Optional environment mapping overrides.
+
+    Returns:
+        List of ``BundleWarning`` advisories.
+    """
+    warnings: list[BundleWarning] = []
+    mapping = mapping or MappingConfig()
+    src_project = bundle.manifest.source_project
+    src_location = bundle.manifest.source_location
+
+    # 1. Check Tools for redacted authentication secrets
+    secret_checks = (
+        ("openApiSpec.authentication.apiKeyConfig.apiKey",
+         ("openApiSpec", "authentication", "apiKeyConfig", "apiKey")),
+        ("openApiSpec.authentication.oauthConfig.clientSecret",
+         ("openApiSpec", "authentication", "oauthConfig", "clientSecret")),
+        ("openApiSpec.authentication.bearerTokenConfig.token",
+         ("openApiSpec", "authentication", "bearerTokenConfig", "token")),
+    )
+    for tool in bundle.tools:
+        tool_name = tool.get("name") or get_display_name(tool)
+        overrides = mapping.secret_overrides.get(tool_name, {})
+        for dot_path, key_chain in secret_checks:
+            parent_obj: Any = tool
+            for k in key_chain[:-1]:
+                if isinstance(parent_obj, dict):
+                    parent_obj = parent_obj.get(k)
+                else:
+                    parent_obj = None
+                    break
+            if isinstance(parent_obj, dict):
+                val = parent_obj.get(key_chain[-1], "")
+                if (dot_path not in overrides and
+                    (not val or "REDACTED" in str(val).upper() or
+                     val == "****")):
+                    warnings.append(
+                        BundleWarning(
+                            severity="warning",
+                            resource_name=tool_name,
+                            code="REDACTED_SECRET",
+                            message=(
+                                f"Tool authentication field '{dot_path}' is "
+                                "empty or redacted by the API. Supply a value "
+                                "via secret_overrides in mapping.json (e.g. "
+                                "'${ENV_VAR}')."),
+                        ))
+
+    # 2. Check Knowledge Base GCS URIs
+    for kb_entry in bundle.knowledge_bases:
+        kb_name = kb_entry.knowledge_base.get("name") or get_display_name(
+            kb_entry.knowledge_base)
+        for doc in kb_entry.documents:
+            uri = doc.get("contentUri", "")
+            if isinstance(uri, str) and uri.startswith("gs://"):
+                rewritten_uri = rewrite_reference_string(
+                    uri,
+                    src_project=src_project,
+                    src_location=src_location,
+                    dst_project=target_project,
+                    dst_location=target_location,
+                    mapping=mapping,
+                )
+                if (src_project and src_project in rewritten_uri and
+                        src_project != target_project):
+                    warnings.append(
+                        BundleWarning(
+                            severity="warning",
+                            resource_name=doc.get("name") or kb_name,
+                            code="SOURCE_GCS_URI",
+                            message=(
+                                f"Document contentUri '{uri}' still references "
+                                f"source project '{src_project}'. Ensure "
+                                "target Dialogflow service agent has GCS read "
+                                "access or remap via string_replacements."),
+                        ))
+
+    # 3. Check external references & regional alignment (Anti-Frankenstein)
+    ext_refs = extract_external_references(bundle,
+                                           target_project=target_project,
+                                           target_location=target_location)
+    for ref in ext_refs:
+        if ref.kind == "gcs_uri":
+            continue
+        mapped = (ref.source_name in mapping.resource_map or any(
+            ref.source_name == app or ref.source_name.startswith(f"{app}/")
+            for app in mapping.ces_app_map))
+        target_ref = rewrite_reference_string(
+            ref.source_name,
+            src_project=src_project,
+            src_location=src_location,
+            dst_project=target_project,
+            dst_location=target_location,
+            mapping=mapping,
+        )
+        ref_loc = get_resource_location(target_ref)
+        if (ref_loc and target_location != "global" and
+                ref_loc != target_location and ref_loc != "global"):
+            warnings.append(
+                BundleWarning(
+                    severity="warning",
+                    resource_name=ref.referenced_by,
+                    code="CROSS_REGION_REF",
+                    message=(f"External {ref.kind} '{target_ref}' resides in "
+                             f"location '{ref_loc}', which differs from target "
+                             f"location '{target_location}'."),
+                ))
+        if not mapped and src_project != target_project:
+            warnings.append(
+                BundleWarning(
+                    severity="warning",
+                    resource_name=ref.referenced_by,
+                    code="UNMAPPED_EXTERNAL_REF",
+                    message=
+                    (f"External {ref.kind} '{ref.source_name}' has no "
+                     "explicit mapping in mapping.json; auto-rewritten to "
+                     f"'{target_ref}'. Verify it exists in '{target_project}'."
+                    ),
+                ))
+
+    if bundle.manifest.workflows_status == "unavailable":
+        src_scope = f"projects/{src_project}/locations/{src_location}"
+        warnings.append(
+            BundleWarning(
+                severity="warning",
+                resource_name=src_scope,
+                code="WORKFLOWS_UNAVAILABLE_ON_SOURCE",
+                message=(
+                    "companionAgentWorkflows endpoint returned HTTP 404 / "
+                    "UNIMPLEMENTED on source project (not allowlisted); no "
+                    "workflows were exported."),
+            ))
+
+    return warnings
+
+
+def canonicalize_for_diff(
+    resource: dict[str, Any],
+    src_project: str,
+    src_location: str,
+    dst_project: str,
+    dst_location: str,
+    id_map: Optional[dict[str, str]] = None,
+    mapping: Optional[MappingConfig] = None,
+) -> dict[str, Any]:
+    """Normalizes a resource for cross-project semantic diff comparison."""
+    return rewrite_resource_payload(
+        resource,
+        src_project=src_project,
+        src_location=src_location,
+        dst_project=dst_project,
+        dst_location=dst_location,
+        id_map=id_map,
+        mapping=mapping,
+        strip_readonly=True,
+    )
+
+
+def diff_dicts(
+    desired: dict[str, Any],
+    existing: dict[str, Any],
+    prefix: str = "",
+) -> list[str]:
+    """Returns a sorted list of dot-paths whose values differ."""
+    changed: list[str] = []
+    all_keys = sorted(set(desired.keys()) | set(existing.keys()))
+    for key in all_keys:
+        path = f"{prefix}.{key}" if prefix else key
+        in_desired = key in desired
+        in_existing = key in existing
+        if in_desired != in_existing:
+            changed.append(path)
+            continue
+        v1 = desired[key]
+        v2 = existing[key]
+        if isinstance(v1, dict) and isinstance(v2, dict):
+            changed.extend(diff_dicts(v1, v2, prefix=path))
+        elif v1 != v2:
+            changed.append(path)
+    return changed
+
+
+def format_resource_slug(resource: dict[str, Any]) -> str:
+    """Creates a filesystem-safe filename slug for a resource."""
+    res_id = get_resource_id(resource) or "item"
+    label = get_display_name(resource)
+    safe_label = re.sub(r"[^a-zA-Z0-9._-]+", "-", label).strip("-").lower()
+    if safe_label and safe_label != res_id.lower():
+        return f"{res_id}__{safe_label[:48]}"
+    return res_id

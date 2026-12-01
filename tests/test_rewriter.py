@@ -1,0 +1,214 @@
+"""Tests for reference rewriting, secret expansion, and preflight checks."""
+
+from __future__ import annotations
+
+from agent_assist_migrator.models import (
+    BundleManifest,
+    ConfigBundle,
+    KnowledgeBaseEntry,
+    MappingConfig,
+)
+from agent_assist_migrator.rewriter import (
+    detect_preflight_warnings,
+    diff_dicts,
+    extract_ces_app_names,
+    extract_external_references,
+    rewrite_reference_string,
+    rewrite_resource_payload,
+)
+
+
+def test_rewrite_reference_string_precedence(monkeypatch) -> None:
+    monkeypatch.setenv("PROD_URL", "https://prod.example.com")
+    mapping = MappingConfig(
+        resource_map={
+            "projects/dev/topics/t1": "projects/prod/topics/t1-override",
+        },
+        ces_app_map={
+            "projects/dev/locations/us/apps/app-dev":
+                ("projects/prod/locations/us/apps/app-prod"),
+        },
+        string_replacements={
+            "https://dev.example.com": "${PROD_URL}",
+        },
+    )
+    id_map = {
+        "projects/dev/locations/us/companionAgents/ca-1": (
+            "projects/prod/locations/northamerica-northeast1/companionAgents/ca-1"
+        ),
+    }
+
+    assert (rewrite_reference_string(
+        "projects/dev/topics/t1",
+        "dev",
+        "us",
+        "prod",
+        "northamerica-northeast1",
+        id_map=id_map,
+        mapping=mapping,
+    ) == "projects/prod/topics/t1-override")
+    assert (rewrite_reference_string(
+        "projects/dev/locations/us/companionAgents/ca-1",
+        "dev",
+        "us",
+        "prod",
+        "northamerica-northeast1",
+        id_map=id_map,
+        mapping=mapping,
+    ) == "projects/prod/locations/northamerica-northeast1/companionAgents/ca-1")
+    assert (rewrite_reference_string(
+        "projects/dev/locations/us/apps/app-dev/tools/lookup",
+        "dev",
+        "us",
+        "prod",
+        "northamerica-northeast1",
+        id_map=id_map,
+        mapping=mapping,
+    ) == "projects/prod/locations/us/apps/app-prod/tools/lookup")
+    assert (rewrite_reference_string(
+        "https://dev.example.com/hook",
+        "dev",
+        "us",
+        "prod",
+        "northamerica-northeast1",
+        id_map=id_map,
+        mapping=mapping,
+    ) == "https://prod.example.com/hook")
+
+
+def test_rewrite_resource_payload_strips_readonly_and_injects_secret(
+    monkeypatch,) -> None:
+    monkeypatch.setenv("MY_API_KEY", "super-secret-value")
+    tool = {
+        "name": "projects/dev/locations/us/tools/t1",
+        "createTime": "2026-01-01T00:00:00Z",
+        "updateTime": "2026-01-02T00:00:00Z",
+        "displayName": "My Tool",
+        "openApiSpec": {
+            "serviceDirectoryConfig": {
+                "service":
+                    "projects/dev/locations/us/namespaces/ns/services/svc"
+            },
+            "authentication": {
+                "apiKeyConfig": {
+                    "keyName": "x-key",
+                    "apiKey": ""
+                }
+            },
+        },
+    }
+    mapping = MappingConfig(
+        secret_overrides={
+            "projects/dev/locations/us/tools/t1": {
+                "openApiSpec.authentication.apiKeyConfig.apiKey":
+                    "${MY_API_KEY}"
+            }
+        })
+
+    rewritten = rewrite_resource_payload(
+        tool,
+        src_project="dev",
+        src_location="us",
+        dst_project="prod",
+        dst_location="northamerica-northeast1",
+        mapping=mapping,
+    )
+
+    assert "name" not in rewritten
+    assert "createTime" not in rewritten
+    assert "updateTime" not in rewritten
+    assert (
+        rewritten["openApiSpec"]["serviceDirectoryConfig"]["service"] ==
+        "projects/prod/locations/northamerica-northeast1/namespaces/ns/services/svc"
+    )
+    assert (rewritten["openApiSpec"]["authentication"]["apiKeyConfig"]["apiKey"]
+            == "super-secret-value")
+
+
+def test_detect_preflight_warnings_and_external_refs() -> None:
+    bundle = ConfigBundle(
+        manifest=BundleManifest(
+            source_project="dev-proj",
+            source_location="us",
+            workflows_status="unavailable",
+        ),
+        tools=[{
+            "name": "projects/dev-proj/locations/us/tools/t1",
+            "openApiSpec": {
+                "authentication": {
+                    "bearerTokenConfig": {
+                        "token": ""
+                    }
+                }
+            },
+        }],
+        knowledge_bases=[
+            KnowledgeBaseEntry(
+                knowledge_base={
+                    "name": "projects/dev-proj/locations/us/knowledgeBases/kb1",
+                    "displayName": "KB",
+                },
+                documents=[{
+                    "name":
+                        "projects/dev-proj/locations/us/knowledgeBases/kb1/documents/d1",
+                    "contentUri":
+                        "gs://dev-proj-bucket/doc.pdf",
+                }],
+            )
+        ],
+        profiles=[{
+            "name": "projects/dev-proj/locations/us/conversationProfiles/p1",
+            "notificationConfig": {
+                "topic": "projects/dev-proj/topics/aa-events"
+            },
+        }],
+    )
+
+    refs = extract_external_references(
+        bundle,
+        target_project="prod-proj",
+        target_location="northamerica-northeast1")
+    kinds = {r.kind for r in refs}
+    assert {"gcs_uri", "pubsub_topic"}.issubset(kinds)
+
+    warnings = detect_preflight_warnings(
+        bundle,
+        target_project="prod-proj",
+        target_location="northamerica-northeast1")
+    codes = {w.code for w in warnings}
+    assert "REDACTED_SECRET" in codes
+    assert "SOURCE_GCS_URI" in codes
+    assert "UNMAPPED_EXTERNAL_REF" in codes
+    assert "WORKFLOWS_UNAVAILABLE_ON_SOURCE" in codes
+
+
+def test_extract_ces_app_names_and_diff_dicts() -> None:
+    obj = {
+        "cesToolSpecs": [{
+            "cesTool": "projects/p/locations/us/apps/a1/tools/t1"
+        }],
+        "toolsetTools": [{
+            "toolset": "projects/p/locations/us/apps/a2/toolsets/ts1"
+        }],
+    }
+    assert extract_ces_app_names(obj) == [
+        "projects/p/locations/us/apps/a1",
+        "projects/p/locations/us/apps/a2",
+    ]
+
+    assert diff_dicts(
+        {
+            "a": 1,
+            "b": {
+                "x": 10,
+                "y": 20
+            }
+        },
+        {
+            "a": 1,
+            "b": {
+                "x": 10,
+                "y": 99
+            }
+        },
+    ) == ["b.y"]
