@@ -86,11 +86,8 @@ class TargetInventory:
             inv.by_type[ResourceType.CES_APP] = ces_apps
         if _need(ResourceType.COMPANION_AGENT_WORKFLOW):
             try:
-                wf_summaries = client.list_workflows()
-                inv.by_type[ResourceType.COMPANION_AGENT_WORKFLOW] = [
-                    client.get_workflow(wf["name"]) if wf.get("name") else wf
-                    for wf in wf_summaries
-                ]
+                inv.by_type[ResourceType.COMPANION_AGENT_WORKFLOW] = (
+                    client.list_workflows())
             except ApiError as err:
                 if err.is_unimplemented():
                     inv.workflows_available = False
@@ -332,8 +329,14 @@ def build_migration_plan(
                         ))
                     continue
 
+                existing_for_diff = existing
+                if (rtype == ResourceType.COMPANION_AGENT_WORKFLOW and
+                        existing_name and "steps" not in existing):
+                    existing_for_diff = target_client.get_workflow(
+                        existing_name)
+
                 existing_norm = canonicalize_for_diff(
-                    existing,
+                    existing_for_diff,
                     src_project=dst_project,
                     src_location=dst_location,
                     dst_project=dst_project,

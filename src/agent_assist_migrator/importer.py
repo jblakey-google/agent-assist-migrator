@@ -285,8 +285,13 @@ def import_bundle(
                         )
                     continue
 
+                existing_for_diff = existing
+                if (rtype == ResourceType.COMPANION_AGENT_WORKFLOW and
+                        target_name and "steps" not in existing):
+                    existing_for_diff = target_client.get_workflow(target_name)
+
                 existing_norm = canonicalize_for_diff(
-                    existing,
+                    existing_for_diff,
                     src_project=dst_project,
                     src_location=dst_location,
                     dst_project=dst_project,
