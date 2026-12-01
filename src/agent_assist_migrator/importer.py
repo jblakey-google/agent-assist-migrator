@@ -20,6 +20,7 @@ from agent_assist_migrator.rewriter import (
     diff_dicts,
     get_display_name,
     get_resource_id,
+    get_resource_location,
     rewrite_resource_payload,
 )
 
@@ -38,7 +39,10 @@ def _create_resource(
     if rtype == ResourceType.TOOL:
         return client.create_tool(payload, tool_id=src_id or None)
     if rtype == ResourceType.CES_APP:
-        return client.import_ces_app(
+        ces_loc = get_resource_location(source_item.get("name", ""))
+        ces_client = (client if not ces_loc or ces_loc == client.location else
+                      client.for_scope(client.project_id, ces_loc))
+        return ces_client.import_ces_app(
             app_content_b64=source_item.get("appContent", ""),
             display_name=payload.get("displayName"),
             app_id=src_id or None,
@@ -195,8 +199,15 @@ def import_bundle(
         ResourceType.CONVERSATION_PROFILE: bundle.profiles,
     }
     needed_types = {rtype for rtype, items in items_by_type.items() if items}
-    target_inv = inventory or TargetInventory.fetch(target_client,
-                                                    needed_types=needed_types)
+    ces_locations = {
+        get_resource_location(a.get("name", "")) or dst_location
+        for a in bundle.ces_apps
+    }
+    target_inv = inventory or TargetInventory.fetch(
+        target_client,
+        needed_types=needed_types,
+        ces_locations=ces_locations or None,
+    )
 
     id_map = IdMap(
         source_project=src_project,

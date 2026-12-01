@@ -98,6 +98,15 @@ def test_export_plan_import_and_idempotent_rerun(
     assert (prod_tool["openApiSpec"]["authentication"]["apiKeyConfig"]["apiKey"]
             == "prod-secret")
 
+    # CompanionAgent workflow spec & embedded guidance path rewritten to new WF ID
+    new_wf_name = id_map.resources[
+        "projects/dev-proj/locations/us/companionAgentWorkflows/wf-1"]
+    prod_ca = fake_store.resources[
+        "projects/prod-proj/locations/us/companionAgents/ca-sample-en"]
+    assert prod_ca["companionAgentWorkflowSpecs"][0]["workflow"] == new_wf_name
+    assert (new_wf_name in prod_ca["skillConfigs"][0]["guidanceSkillConfig"]
+            ["overarchingGuidance"])
+
     # 4. Plan again -> all SKIP (zero drift!)
     plan2 = build_migration_plan(bundle, dst, mapping=mapping)
     assert all(a.operation == ActionOp.SKIP for a in plan2.actions)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 from typing import Any, Callable, Optional
 
 from agent_assist_migrator.client import ApiError, DialogflowRestClient
@@ -19,6 +20,31 @@ from agent_assist_migrator.rewriter import (
     extract_external_references,
     get_resource_location,
 )
+
+_WORKFLOW_NAME_RE = re.compile(r"projects/[^/\s\"')]+/locations/[^/\s\"')]+"
+                               r"/companionAgentWorkflows/[A-Za-z0-9_-]+")
+
+
+def _extract_workflow_refs(companion_agents: list[dict[str, Any]]) -> set[str]:
+    """Extracts workflow resource names referenced by CompanionAgents."""
+    refs: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            refs.update(_WORKFLOW_NAME_RE.findall(node))
+        elif isinstance(node, dict):
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    for ca in companion_agents:
+        for spec in ca.get("companionAgentWorkflowSpecs", []) or []:
+            if isinstance(spec, dict) and isinstance(spec.get("workflow"), str):
+                refs.add(spec["workflow"])
+        _walk(ca)
+    return refs
 
 
 def _extract_profile_dependencies(
@@ -252,7 +278,29 @@ def export_bundle(
     if _want(ResourceType.COMPANION_AGENT_WORKFLOW
             ) and include_workflows is not False:
         try:
-            exported_workflows = client.list_workflows()
+            if export_all or (only_types is not None and not profiles):
+                wf_summaries = client.list_workflows()
+                for wf in wf_summaries:
+                    wf_name = wf.get("name", "")
+                    if wf_name:
+                        exported_workflows.append(
+                            _client_for(wf_name).get_workflow(wf_name))
+            else:
+                wf_refs = _extract_workflow_refs(list(exported_ca_map.values()))
+                for wf_name in sorted(wf_refs):
+                    try:
+                        exported_workflows.append(
+                            _client_for(wf_name).get_workflow(wf_name))
+                    except ApiError as err:
+                        if err.is_unimplemented() and include_workflows is None:
+                            raise
+                        warnings.append(
+                            BundleWarning(
+                                severity="warning",
+                                resource_name=wf_name,
+                                code="MISSING_DEPENDENCY",
+                                message=f"Failed to fetch Workflow: {err}",
+                            ))
             workflows_status = "exported"
         except ApiError as err:
             if err.is_unimplemented() and include_workflows is None:

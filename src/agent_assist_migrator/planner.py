@@ -24,6 +24,7 @@ from agent_assist_migrator.rewriter import (
     diff_dicts,
     get_display_name,
     get_resource_id,
+    get_resource_location,
     rewrite_resource_payload,
 )
 
@@ -51,6 +52,7 @@ class TargetInventory:
         cls,
         client: DialogflowRestClient,
         needed_types: Optional[set[ResourceType]] = None,
+        ces_locations: Optional[set[str]] = None,
     ) -> "TargetInventory":
         """Fetches existing resources from the target project/location."""
         inv = cls()
@@ -72,14 +74,23 @@ class TargetInventory:
             inv.by_type[ResourceType.CONVERSATION_PROFILE] = (
                 client.list_conversation_profiles())
         if _need(ResourceType.CES_APP):
-            try:
-                inv.by_type[ResourceType.CES_APP] = client.list_ces_apps()
-            except ApiError:
-                inv.by_type[ResourceType.CES_APP] = []
+            ces_apps: list[dict[str, Any]] = []
+            locs = ces_locations or {client.location}
+            for loc in sorted(locs):
+                scoped = (client if loc == client.location else
+                          client.for_scope(client.project_id, loc))
+                try:
+                    ces_apps.extend(scoped.list_ces_apps())
+                except ApiError:
+                    pass
+            inv.by_type[ResourceType.CES_APP] = ces_apps
         if _need(ResourceType.COMPANION_AGENT_WORKFLOW):
             try:
-                inv.by_type[ResourceType.COMPANION_AGENT_WORKFLOW] = (
-                    client.list_workflows())
+                wf_summaries = client.list_workflows()
+                inv.by_type[ResourceType.COMPANION_AGENT_WORKFLOW] = [
+                    client.get_workflow(wf["name"]) if wf.get("name") else wf
+                    for wf in wf_summaries
+                ]
             except ApiError as err:
                 if err.is_unimplemented():
                     inv.workflows_available = False
@@ -207,8 +218,15 @@ def build_migration_plan(
         rtype for rtype in IMPORT_ORDER
         if _bundle_items_for_type(bundle, rtype)
     }
-    target_inv = inventory or TargetInventory.fetch(target_client,
-                                                    needed_types=needed_types)
+    ces_locations = {
+        get_resource_location(a.get("name", "")) or dst_location
+        for a in bundle.ces_apps
+    }
+    target_inv = inventory or TargetInventory.fetch(
+        target_client,
+        needed_types=needed_types,
+        ces_locations=ces_locations or None,
+    )
 
     warnings = detect_preflight_warnings(
         bundle,
@@ -347,13 +365,16 @@ def build_migration_plan(
             else:
                 src_id = get_resource_id(item)
                 collection = _COLLECTION_NAMES[rtype]
+                item_dst_loc = (get_resource_location(src_name) or dst_location
+                                if rtype == ResourceType.CES_APP else
+                                dst_location)
                 if preserve_ids and rtype in ID_PRESERVING_TYPES and src_id:
                     predicted_target = (
-                        f"projects/{dst_project}/locations/{dst_location}/"
+                        f"projects/{dst_project}/locations/{item_dst_loc}/"
                         f"{collection}/{src_id}")
                 else:
                     predicted_target = (
-                        f"projects/{dst_project}/locations/{dst_location}/"
+                        f"projects/{dst_project}/locations/{item_dst_loc}/"
                         f"{collection}/<new:{src_id or display}>")
                 if src_name:
                     projected_id_map[src_name] = predicted_target

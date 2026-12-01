@@ -76,18 +76,18 @@ def dialogflow_base_url(location: str) -> str:
     return f"https://{location}-dialogflow.googleapis.com"
 
 
-def ces_base_url(location: str) -> str:
-    """Returns the CES REST base URL for a GCP location.
+def ces_base_url(location: str = "global") -> str:
+    """Returns the CES REST base URL.
 
     Args:
-        location: CES location (e.g. ``'us'``, ``'global'``).
+        location: Unused; CES routes all regions through ``ces.googleapis.com``
+            with the location embedded in the resource path.
 
     Returns:
         HTTPS base URL without trailing slash.
     """
-    if location == "global":
-        return "https://ces.googleapis.com"
-    return f"https://{location}-ces.googleapis.com"
+    del location
+    return "https://ces.googleapis.com"
 
 
 def _build_ssl_context() -> ssl.SSLContext:

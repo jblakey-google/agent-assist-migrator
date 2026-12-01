@@ -312,10 +312,20 @@ def fake_store() -> FakeCloudStore:
             "cesTool":
                 "projects/dev-proj/locations/us/apps/ces-dev/tools/lookup_account"
         }],
+        "companionAgentWorkflowSpecs": [{
+            "workflow":
+                "projects/dev-proj/locations/us/companionAgentWorkflows/wf-1",
+            "proactiveEnabled":
+                True,
+            "reactiveEnabled":
+                True,
+        }],
         "skillConfigs": [{
             "skillTriggeringEvent": "CUSTOMER_MESSAGE",
             "guidanceSkillConfig": {
-                "overarchingGuidance": "Verify caller identity first."
+                "overarchingGuidance":
+                    "Verify caller identity first and run "
+                    "projects/dev-proj/locations/us/companionAgentWorkflows/wf-1."
             },
         }],
     })

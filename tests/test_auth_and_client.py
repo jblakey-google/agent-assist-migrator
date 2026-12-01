@@ -24,7 +24,7 @@ def test_base_urls() -> None:
     assert (dialogflow_base_url("northamerica-northeast1") ==
             "https://northamerica-northeast1-dialogflow.googleapis.com")
     assert ces_base_url("global") == "https://ces.googleapis.com"
-    assert ces_base_url("us") == "https://us-ces.googleapis.com"
+    assert ces_base_url("us") == "https://ces.googleapis.com"
 
 
 def test_get_access_token_env_and_explicit(monkeypatch) -> None:

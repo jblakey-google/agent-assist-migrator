@@ -256,6 +256,12 @@ def rewrite_reference_string(
     if id_map and value in id_map:
         return id_map[value]
 
+    if id_map:
+        for src_res, dst_res in id_map.items():
+            if value.startswith(f"{src_res}/"):
+                suffix = value[len(src_res):]
+                return f"{dst_res}{suffix}"
+
     if mapping:
         for src_app, dst_app in mapping.ces_app_map.items():
             if value == src_app or value.startswith(f"{src_app}/"):
@@ -263,6 +269,22 @@ def rewrite_reference_string(
                 return f"{expand_env_vars(dst_app)}{suffix}"
 
     out = value
+    # Replace embedded resource paths inside prose/schemas (e.g. guidance text).
+    if mapping:
+        for src_res, dst_res in sorted(mapping.resource_map.items(),
+                                       key=lambda kv: -len(kv[0])):
+            if src_res in out:
+                out = out.replace(src_res, expand_env_vars(dst_res))
+        for src_app, dst_app in sorted(mapping.ces_app_map.items(),
+                                       key=lambda kv: -len(kv[0])):
+            if src_app in out:
+                out = out.replace(src_app, expand_env_vars(dst_app))
+    if id_map:
+        for src_res, dst_res in sorted(id_map.items(),
+                                       key=lambda kv: -len(kv[0])):
+            if src_res in out:
+                out = out.replace(src_res, dst_res)
+
     if src_project and dst_project:
         src_loc_prefix = f"projects/{src_project}/locations/{src_location}/"
         dst_loc_prefix = f"projects/{dst_project}/locations/{dst_location}/"
