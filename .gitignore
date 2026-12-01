@@ -16,3 +16,5 @@ id_map.json
 .env
 .DS_Store
 TODO.md
+local_fixtures/
+*.xml
