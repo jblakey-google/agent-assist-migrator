@@ -15,6 +15,7 @@ from agent_assist_migrator.rewriter import (
     extract_external_references,
     rewrite_reference_string,
     rewrite_resource_payload,
+    strip_unsupported_profile_features,
 )
 
 
@@ -212,3 +213,54 @@ def test_extract_ces_app_names_and_diff_dicts() -> None:
             }
         },
     ) == ["b.y"]
+
+
+def test_strip_unsupported_features_and_bundled_ces_warning_suppression(
+) -> None:
+    bundle = ConfigBundle(
+        manifest=BundleManifest(source_project="dev-proj",
+                                source_location="global"),
+        ces_apps=[{
+            "name": "projects/dev-proj/locations/us/apps/app1"
+        }],
+        companion_agents=[{
+            "name":
+                "projects/dev-proj/locations/global/companionAgents/ca1",
+            "cesToolSpecs": [{
+                "cesTool": "projects/dev-proj/locations/us/apps/app1/tools/t1"
+            }],
+        }],
+        profiles=[{
+            "name":
+                "projects/dev-proj/locations/global/conversationProfiles/p1",
+            "humanAgentAssistantConfig": {
+                "humanAgentSuggestionConfig": {
+                    "featureConfigs": [
+                        {
+                            "suggestionFeature": {
+                                "type": "SPELL_GRAMMAR_CORRECTION"
+                            }
+                        },
+                        {
+                            "suggestionFeature": {
+                                "type": "KNOWLEDGE_ASSIST"
+                            }
+                        },
+                    ]
+                }
+            },
+        }],
+    )
+    warnings = detect_preflight_warnings(bundle,
+                                         target_project="prod-proj",
+                                         target_location="global")
+    codes = [w.code for w in warnings]
+    assert "UNMAPPED_EXTERNAL_REF" not in codes
+    assert "UNSUPPORTED_SUGGESTION_FEATURE" in codes
+
+    removed = strip_unsupported_profile_features(bundle.profiles[0])
+    assert removed == ["SPELL_GRAMMAR_CORRECTION"]
+    kept = bundle.profiles[0]["humanAgentAssistantConfig"][
+        "humanAgentSuggestionConfig"]["featureConfigs"]
+    assert len(kept) == 1
+    assert kept[0]["suggestionFeature"]["type"] == "KNOWLEDGE_ASSIST"

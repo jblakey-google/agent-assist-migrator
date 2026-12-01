@@ -22,6 +22,7 @@ from agent_assist_migrator.rewriter import (
     get_resource_id,
     get_resource_location,
     rewrite_resource_payload,
+    strip_unsupported_profile_features,
 )
 
 
@@ -154,6 +155,7 @@ def import_bundle(
     conflict_policy: ConflictPolicy = ConflictPolicy.UPDATE,
     preserve_ids: bool = True,
     publish_workflows: bool = False,
+    strip_unsupported_features: bool = False,
     mapping: Optional[MappingConfig] = None,
     inventory: Optional[TargetInventory] = None,
 ) -> IdMap:
@@ -257,6 +259,17 @@ def import_bundle(
                 mapping=mapping,
                 strip_readonly=True,
             )
+            if (strip_unsupported_features and
+                    rtype == ResourceType.CONVERSATION_PROFILE):
+                removed = strip_unsupported_profile_features(payload)
+                if removed:
+                    removed_str = ", ".join(removed)
+                    id_map.warnings.append({
+                        "code":
+                            "STRIPPED_UNSUPPORTED_FEATURES",
+                        "message": (f"Omitted {removed_str} from profile "
+                                    f"'{display}'."),
+                    })
 
             if existing is not None:
                 target_name = existing.get("name", "")

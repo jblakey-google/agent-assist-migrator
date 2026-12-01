@@ -156,7 +156,7 @@ class FakeCloudStore:
         if collection == "companionAgentWorkflows":
             payload = copy.deepcopy(
                 body.get("companion_agent_workflow") or
-                body.get("companionAgentWorkflow") or {})
+                body.get("companionAgentWorkflow") or body)
             res_id = self._next_id("wf")
         elif collection == "companionAgents":
             payload = copy.deepcopy(body)

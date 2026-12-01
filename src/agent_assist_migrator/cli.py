@@ -219,6 +219,7 @@ def _cmd_plan(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         target_client,
         conflict_policy=ConflictPolicy(args.on_conflict),
         preserve_ids=not args.no_preserve_ids,
+        strip_unsupported_features=args.strip_unsupported_features,
         mapping=mapping,
     )
     _print_plan(plan, as_json=args.json)
@@ -231,6 +232,7 @@ def _execute_plan_and_import(
     conflict_policy: ConflictPolicy,
     preserve_ids: bool,
     publish_workflows: bool,
+    strip_unsupported_features: bool,
     mapping: MappingConfig,
     dry_run: bool,
     assume_yes: bool,
@@ -243,6 +245,7 @@ def _execute_plan_and_import(
         target_client,
         conflict_policy=conflict_policy,
         preserve_ids=preserve_ids,
+        strip_unsupported_features=strip_unsupported_features,
         mapping=mapping,
     )
 
@@ -263,6 +266,7 @@ def _execute_plan_and_import(
         conflict_policy=conflict_policy,
         preserve_ids=preserve_ids,
         publish_workflows=publish_workflows,
+        strip_unsupported_features=strip_unsupported_features,
         mapping=mapping,
     )
     if state_out:
@@ -300,6 +304,7 @@ def _cmd_import(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         conflict_policy=ConflictPolicy(args.on_conflict),
         preserve_ids=not args.no_preserve_ids,
         publish_workflows=args.publish_workflows,
+        strip_unsupported_features=args.strip_unsupported_features,
         mapping=mapping,
         dry_run=args.dry_run,
         assume_yes=args.yes,
@@ -339,6 +344,7 @@ def _cmd_migrate(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         conflict_policy=ConflictPolicy(args.on_conflict),
         preserve_ids=not args.no_preserve_ids,
         publish_workflows=args.publish_workflows,
+        strip_unsupported_features=args.strip_unsupported_features,
         mapping=mapping,
         dry_run=args.dry_run,
         assume_yes=args.yes,
@@ -501,6 +507,12 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help=("Let target project assign fresh IDs for "
                   "Tools/Generators/CompanionAgents"),
+        )
+        p.add_argument(
+            "--strip-unsupported-features",
+            action="store_true",
+            help=("Omit non-portable SuggestionFeature types (such as "
+                  "SPELL_GRAMMAR_CORRECTION) rejected by v2beta1 create/patch"),
         )
         p.add_argument("--json", action="store_true")
         _add_auth_args(p)

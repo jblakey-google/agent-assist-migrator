@@ -401,11 +401,9 @@ class DialogflowRestClient:
         )
 
     def create_workflow(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Creates a CompanionAgentWorkflow using the wrapped request body."""
-        body = (payload if "companion_agent_workflow" in payload or
-                "companionAgentWorkflow" in payload else {
-                    "companion_agent_workflow": payload
-                })
+        """Creates a CompanionAgentWorkflow."""
+        body = (payload.get("companion_agent_workflow") or
+                payload.get("companionAgentWorkflow") or payload)
         return self.request(
             "POST",
             f"/v2beta1/{self.parent}/companionAgentWorkflows",

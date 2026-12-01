@@ -26,6 +26,7 @@ from agent_assist_migrator.rewriter import (
     get_resource_id,
     get_resource_location,
     rewrite_resource_payload,
+    strip_unsupported_profile_features,
 )
 
 _COLLECTION_NAMES: dict[ResourceType, str] = {
@@ -187,6 +188,7 @@ def build_migration_plan(
     target_client: DialogflowRestClient,
     conflict_policy: ConflictPolicy = ConflictPolicy.UPDATE,
     preserve_ids: bool = True,
+    strip_unsupported_features: bool = False,
     mapping: Optional[MappingConfig] = None,
     inventory: Optional[TargetInventory] = None,
 ) -> MigrationPlan:
@@ -299,6 +301,9 @@ def build_migration_plan(
                 mapping=mapping,
                 strip_readonly=True,
             )
+            if (strip_unsupported_features and
+                    rtype == ResourceType.CONVERSATION_PROFILE):
+                strip_unsupported_profile_features(desired_payload)
 
             if existing is not None:
                 existing_name = existing.get("name", "")

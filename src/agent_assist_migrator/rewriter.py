@@ -30,6 +30,12 @@ READ_ONLY_FIELDS: frozenset[str] = frozenset({
     "etag",
 })
 
+# SuggestionFeature.type values returned by GET that v2beta1 POST/PATCH rejects
+# on non-allowlisted or standard projects.
+NON_PORTABLE_SUGGESTION_FEATURES: frozenset[str] = frozenset({
+    "SPELL_GRAMMAR_CORRECTION",
+})
+
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 _RESOURCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -487,15 +493,21 @@ def detect_preflight_warnings(
                         ))
 
     # 3. Check external references & regional alignment (Anti-Frankenstein)
+    bundled_ces_apps = {
+        app.get("name", "") for app in bundle.ces_apps if app.get("name")
+    }
     ext_refs = extract_external_references(bundle,
                                            target_project=target_project,
                                            target_location=target_location)
     for ref in ext_refs:
         if ref.kind == "gcs_uri":
             continue
-        mapped = (ref.source_name in mapping.resource_map or any(
-            ref.source_name == app or ref.source_name.startswith(f"{app}/")
-            for app in mapping.ces_app_map))
+        in_bundled_ces = (ref.kind in ("ces_tool", "ces_toolset") and "/".join(
+            ref.source_name.split("/")[:6]) in bundled_ces_apps)
+        mapped = (
+            in_bundled_ces or ref.source_name in mapping.resource_map or
+            any(ref.source_name == app or ref.source_name.startswith(f"{app}/")
+                for app in mapping.ces_app_map))
         target_ref = rewrite_reference_string(
             ref.source_name,
             src_project=src_project,
@@ -529,6 +541,31 @@ def detect_preflight_warnings(
                     ),
                 ))
 
+    # 4. Check for non-portable SuggestionFeature types on profiles
+    for prof in bundle.profiles:
+        prof_name = prof.get("name") or get_display_name(prof)
+        haa = prof.get("humanAgentAssistantConfig", {})
+        for cfg_key in ("humanAgentSuggestionConfig",
+                        "endUserSuggestionConfig"):
+            cfg = haa.get(cfg_key)
+            if not isinstance(cfg, dict):
+                continue
+            for fc in cfg.get("featureConfigs", []) or []:
+                ftype = (fc.get("suggestionFeature", {}) if isinstance(
+                    fc, dict) else {}).get("type")
+                if ftype in NON_PORTABLE_SUGGESTION_FEATURES:
+                    warnings.append(
+                        BundleWarning(
+                            severity="warning",
+                            resource_name=prof_name,
+                            code="UNSUPPORTED_SUGGESTION_FEATURE",
+                            message=(
+                                f"Profile contains suggestionFeature '{ftype}' "
+                                "which public v2beta1 create/patch may reject. "
+                                "Pass --strip-unsupported-features to omit it."
+                            ),
+                        ))
+
     if bundle.manifest.workflows_status == "unavailable":
         src_scope = f"projects/{src_project}/locations/{src_location}"
         warnings.append(
@@ -543,6 +580,38 @@ def detect_preflight_warnings(
             ))
 
     return warnings
+
+
+def strip_unsupported_profile_features(payload: dict[str, Any]) -> list[str]:
+    """Removes non-portable SuggestionFeature entries from a profile payload.
+
+    Args:
+        payload: Rewritten ConversationProfile dictionary (mutated in place).
+
+    Returns:
+        List of removed feature type names.
+    """
+    removed: list[str] = []
+    haa = payload.get("humanAgentAssistantConfig")
+    if not isinstance(haa, dict):
+        return removed
+    for cfg_key in ("humanAgentSuggestionConfig", "endUserSuggestionConfig"):
+        cfg = haa.get(cfg_key)
+        if not isinstance(cfg, dict):
+            continue
+        fcs = cfg.get("featureConfigs")
+        if not isinstance(fcs, list):
+            continue
+        kept: list[Any] = []
+        for fc in fcs:
+            ftype = (fc.get("suggestionFeature", {})
+                     if isinstance(fc, dict) else {}).get("type")
+            if ftype in NON_PORTABLE_SUGGESTION_FEATURES:
+                removed.append(str(ftype))
+            else:
+                kept.append(fc)
+        cfg["featureConfigs"] = kept
+    return removed
 
 
 def canonicalize_for_diff(
