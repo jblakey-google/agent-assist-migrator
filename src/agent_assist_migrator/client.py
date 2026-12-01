@@ -139,6 +139,26 @@ class DialogflowRestClient:
         self._ces_url = ces_base_url(location)
         self._ssl_ctx = _build_ssl_context()
         self._opener = opener
+        self._project_number: Optional[str] = None
+        self._project_number_checked = False
+
+    def get_project_number(self) -> Optional[str]:
+        """Returns the numeric GCP project number if resolvable, else None."""
+        if self._project_number_checked:
+            return self._project_number
+        self._project_number_checked = True
+        try:
+            resp = self.request(
+                "GET",
+                f"/v1/projects/{self.project_id}",
+                base_url="https://cloudresourcemanager.googleapis.com",
+            )
+            num = resp.get("projectNumber")
+            if isinstance(num, str) and num:
+                self._project_number = num
+        except ApiError:
+            self._project_number = None
+        return self._project_number
 
     @property
     def parent(self) -> str:
@@ -738,6 +758,31 @@ class DialogflowRestClient:
             "POST",
             f"/v1beta/{self.parent}/apps:importApp",
             body=body,
+            base_url=self._ces_url,
+        )
+        return self._poll_ces_operation(op)
+
+    def create_ces_app(
+        self,
+        payload: dict[str, Any],
+        app_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Creates a CES app via ``apps.create``."""
+        params = {"appId": app_id} if app_id else None
+        op = self.request(
+            "POST",
+            f"/v1beta/{self.parent}/apps",
+            query_params=params,
+            body=payload,
+            base_url=self._ces_url,
+        )
+        return self._poll_ces_operation(op)
+
+    def delete_ces_app(self, app_name: str) -> dict[str, Any]:
+        """Deletes a CES app via ``apps.delete``."""
+        op = self.request(
+            "DELETE",
+            f"/v1beta/{app_name}",
             base_url=self._ces_url,
         )
         return self._poll_ces_operation(op)

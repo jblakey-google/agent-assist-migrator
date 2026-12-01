@@ -9,6 +9,7 @@ from agent_assist_migrator.models import (
     MappingConfig,
 )
 from agent_assist_migrator.rewriter import (
+    canonicalize_for_diff,
     detect_preflight_warnings,
     diff_dicts,
     extract_ces_app_names,
@@ -264,3 +265,24 @@ def test_strip_unsupported_features_and_bundled_ces_warning_suppression(
         "humanAgentSuggestionConfig"]["featureConfigs"]
     assert len(kept) == 1
     assert kept[0]["suggestionFeature"]["type"] == "KNOWLEDGE_ASSIST"
+
+
+def test_canonicalize_for_diff_normalizes_project_number() -> None:
+    prof = {
+        "name": "projects/prod-proj/locations/global/conversationProfiles/p1",
+        "projectNumber": "999999999",
+        "automatedAgentConfig": {
+            "agent": "projects/999999999/locations/us/apps/app-1"
+        },
+    }
+    norm = canonicalize_for_diff(
+        prof,
+        src_project="prod-proj",
+        src_location="global",
+        dst_project="prod-proj",
+        dst_location="global",
+        project_number="999999999",
+    )
+    assert "projectNumber" not in norm
+    assert (norm["automatedAgentConfig"]["agent"] ==
+            "projects/prod-proj/locations/us/apps/app-1")

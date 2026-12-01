@@ -305,14 +305,23 @@ def import_bundle(
                         target_name and "steps" not in existing):
                     existing_for_diff = target_client.get_workflow(target_name)
 
+                desired_norm = canonicalize_for_diff(
+                    payload,
+                    src_project=dst_project,
+                    src_location=dst_location,
+                    dst_project=dst_project,
+                    dst_location=dst_location,
+                    project_number=target_inv.project_number,
+                )
                 existing_norm = canonicalize_for_diff(
                     existing_for_diff,
                     src_project=dst_project,
                     src_location=dst_location,
                     dst_project=dst_project,
                     dst_location=dst_location,
+                    project_number=target_inv.project_number,
                 )
-                if not diff_dicts(payload, existing_norm):
+                if not diff_dicts(desired_norm, existing_norm):
                     id_map.applied.append({
                         "type": rtype.value,
                         "operation": "SKIP",

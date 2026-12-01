@@ -311,6 +311,7 @@ def export_bundle(
     if include_ces_apps and _want(ResourceType.CES_APP):
         ces_app_names: set[str] = set()
         for item in [
+                *exported_profiles,
                 *exported_ca_map.values(),
                 *exported_gen_map.values(),
                 *exported_workflows,

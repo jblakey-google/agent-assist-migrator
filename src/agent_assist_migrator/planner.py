@@ -47,6 +47,7 @@ class TargetInventory:
     by_type: dict[ResourceType, list[dict[str,
                                           Any]]] = field(default_factory=dict)
     workflows_available: bool = True
+    project_number: Optional[str] = None
 
     @classmethod
     def fetch(
@@ -95,6 +96,14 @@ class TargetInventory:
                     inv.by_type[ResourceType.COMPANION_AGENT_WORKFLOW] = []
                 else:
                     raise
+
+        for prof in inv.by_type.get(ResourceType.CONVERSATION_PROFILE, []):
+            num = prof.get("projectNumber")
+            if isinstance(num, str) and num:
+                inv.project_number = num
+                break
+        if not inv.project_number:
+            inv.project_number = client.get_project_number()
         return inv
 
     def find_match(
@@ -340,14 +349,23 @@ def build_migration_plan(
                     existing_for_diff = target_client.get_workflow(
                         existing_name)
 
+                desired_norm = canonicalize_for_diff(
+                    desired_payload,
+                    src_project=dst_project,
+                    src_location=dst_location,
+                    dst_project=dst_project,
+                    dst_location=dst_location,
+                    project_number=target_inv.project_number,
+                )
                 existing_norm = canonicalize_for_diff(
                     existing_for_diff,
                     src_project=dst_project,
                     src_location=dst_location,
                     dst_project=dst_project,
                     dst_location=dst_location,
+                    project_number=target_inv.project_number,
                 )
-                changed = diff_dicts(desired_payload, existing_norm)
+                changed = diff_dicts(desired_norm, existing_norm)
                 if not changed:
                     plan.actions.append(
                         PlannedAction(

@@ -28,6 +28,7 @@ READ_ONLY_FIELDS: frozenset[str] = frozenset({
     "state",
     "latestReloadStatus",
     "etag",
+    "projectNumber",
 })
 
 # SuggestionFeature.type values returned by GET that v2beta1 POST/PATCH rejects
@@ -622,9 +623,10 @@ def canonicalize_for_diff(
     dst_location: str,
     id_map: Optional[dict[str, str]] = None,
     mapping: Optional[MappingConfig] = None,
+    project_number: Optional[str] = None,
 ) -> dict[str, Any]:
     """Normalizes a resource for cross-project semantic diff comparison."""
-    return rewrite_resource_payload(
+    normalized = rewrite_resource_payload(
         resource,
         src_project=src_project,
         src_location=src_location,
@@ -634,6 +636,16 @@ def canonicalize_for_diff(
         mapping=mapping,
         strip_readonly=True,
     )
+    if project_number and dst_project and project_number != dst_project:
+        normalized = rewrite_resource_payload(
+            normalized,
+            src_project=project_number,
+            src_location=dst_location,
+            dst_project=dst_project,
+            dst_location=dst_location,
+            strip_readonly=True,
+        )
+    return normalized
 
 
 def diff_dicts(
