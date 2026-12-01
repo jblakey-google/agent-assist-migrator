@@ -161,3 +161,16 @@ make test
 make format
 make lint
 ```
+
+### Live GCP Integration Validation
+
+To validate end-to-end against two live GCP projects (creates a synthetic Tool → Generator → Workflow → Companion Agent → Conversation Profile from scratch, exports, imports, verifies parity/updates, and tears down both projects):
+
+```bash
+AA_MIGRATE_SRC_PROJECT=my-dev-project \
+AA_MIGRATE_DST_PROJECT=my-staging-project \
+AA_MIGRATE_LOCATION=global \
+make test-live
+```
+
+Optionally pass `AA_MIGRATE_EXISTING_PROFILE=<profile-id>` (and `AA_MIGRATE_MAP_FILE=./mapping.json`) to also test cloning an existing profile into the target project and tearing down the cloned resources afterward.

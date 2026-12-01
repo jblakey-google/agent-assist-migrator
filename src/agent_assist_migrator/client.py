@@ -320,6 +320,14 @@ class DialogflowRestClient:
             body=payload,
         )
 
+    def delete_conversation_profile(self, name_or_id: str) -> dict[str, Any]:
+        """Deletes a ConversationProfile."""
+        profile_id = name_or_id.split("/")[-1]
+        return self.request(
+            "DELETE",
+            f"/v2beta1/{self.parent}/conversationProfiles/{profile_id}",
+        )
+
     # ------------------------------------------------------------------
     # Companion Agents
     # ------------------------------------------------------------------
@@ -371,6 +379,14 @@ class DialogflowRestClient:
             f"/v2beta1/{self.parent}/companionAgents/{agent_id}",
             query_params=params,
             body=payload,
+        )
+
+    def delete_companion_agent(self, name_or_id: str) -> dict[str, Any]:
+        """Deletes a CompanionAgent."""
+        agent_id = name_or_id.split("/")[-1]
+        return self.request(
+            "DELETE",
+            f"/v2beta1/{self.parent}/companionAgents/{agent_id}",
         )
 
     # ------------------------------------------------------------------
@@ -439,6 +455,18 @@ class DialogflowRestClient:
             body={"mark_live": mark_live},
         )
 
+    def delete_workflow(self,
+                        name_or_id: str,
+                        force: bool = True) -> dict[str, Any]:
+        """Deletes a CompanionAgentWorkflow (with versions if ``force``)."""
+        wf_id = name_or_id.split("/")[-1]
+        params = {"force": "true"} if force else None
+        return self.request(
+            "DELETE",
+            f"/v2beta1/{self.parent}/companionAgentWorkflows/{wf_id}",
+            query_params=params,
+        )
+
     # ------------------------------------------------------------------
     # Generators
     # ------------------------------------------------------------------
@@ -488,6 +516,14 @@ class DialogflowRestClient:
             f"/v2beta1/{self.parent}/generators/{gen_id}",
             query_params=params,
             body=payload,
+        )
+
+    def delete_generator(self, name_or_id: str) -> dict[str, Any]:
+        """Deletes a Generator."""
+        gen_id = name_or_id.split("/")[-1]
+        return self.request(
+            "DELETE",
+            f"/v2beta1/{self.parent}/generators/{gen_id}",
         )
 
     # ------------------------------------------------------------------
@@ -541,6 +577,14 @@ class DialogflowRestClient:
             body=payload,
         )
 
+    def delete_tool(self, name_or_id: str) -> dict[str, Any]:
+        """Deletes a Tool."""
+        tool_id = name_or_id.split("/")[-1]
+        return self.request(
+            "DELETE",
+            f"/v2beta1/{self.parent}/tools/{tool_id}",
+        )
+
     # ------------------------------------------------------------------
     # Knowledge Bases & Documents
     # ------------------------------------------------------------------
@@ -584,6 +628,18 @@ class DialogflowRestClient:
             f"/v2beta1/{self.parent}/knowledgeBases/{kb_id}",
             query_params=params,
             body=payload,
+        )
+
+    def delete_knowledge_base(self,
+                              name_or_id: str,
+                              force: bool = True) -> dict[str, Any]:
+        """Deletes a KnowledgeBase (and documents when ``force=True``)."""
+        kb_id = name_or_id.split("/")[-1]
+        params = {"force": "true"} if force else None
+        return self.request(
+            "DELETE",
+            f"/v2beta1/{self.parent}/knowledgeBases/{kb_id}",
+            query_params=params,
         )
 
     def list_documents(self, kb_name_or_id: str) -> list[dict[str, Any]]:

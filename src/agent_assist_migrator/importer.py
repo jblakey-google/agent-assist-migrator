@@ -83,9 +83,11 @@ def _patch_resource(
                                             payload,
                                             update_mask=mask)
     if rtype == ResourceType.CONVERSATION_PROFILE:
+        # Dialogflow rejects timeZone in ConversationProfile updateMask.
+        profile_mask = [m for m in mask if m != "timeZone"]
         return client.patch_conversation_profile(target_name,
                                                  payload,
-                                                 update_mask=mask)
+                                                 update_mask=profile_mask)
     raise ValueError(f"PATCH not supported for resource type: {rtype}")
 
 

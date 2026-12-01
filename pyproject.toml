@@ -24,3 +24,6 @@ packages = ["src/agent_assist_migrator"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+  "integration: opt-in live GCP integration tests (require AA_MIGRATE_SRC_PROJECT and AA_MIGRATE_DST_PROJECT)",
+]
