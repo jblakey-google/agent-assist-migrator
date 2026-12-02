@@ -436,13 +436,21 @@ class DialogflowRestClient:
             query_params=params,
         )
 
-    def create_workflow(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def create_workflow(
+        self,
+        payload: dict[str, Any],
+        workflow_id: Optional[str] = None,
+    ) -> dict[str, Any]:
         """Creates a CompanionAgentWorkflow."""
         body = (payload.get("companion_agent_workflow") or
                 payload.get("companionAgentWorkflow") or payload)
+        params = ({
+            "companionAgentWorkflowId": workflow_id
+        } if workflow_id else None)
         return self.request(
             "POST",
             f"/v2beta1/{self.parent}/companionAgentWorkflows",
+            query_params=params,
             body=body,
         )
 
@@ -786,3 +794,51 @@ class DialogflowRestClient:
             base_url=self._ces_url,
         )
         return self._poll_ces_operation(op)
+
+    def list_ces_tools(self, app_name: str) -> list[dict[str, Any]]:
+        """Lists Tools inside a CES v1beta app."""
+        return self._list_paginated(
+            f"/v1beta/{app_name}/tools",
+            ("tools",),
+            base_url=self._ces_url,
+        )
+
+    def create_ces_tool(
+        self,
+        app_name: str,
+        payload: dict[str, Any],
+        tool_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Creates a Tool inside a CES v1beta app."""
+        params = {"toolId": tool_id} if tool_id else None
+        return self.request(
+            "POST",
+            f"/v1beta/{app_name}/tools",
+            query_params=params,
+            body=payload,
+            base_url=self._ces_url,
+        )
+
+    def list_ces_toolsets(self, app_name: str) -> list[dict[str, Any]]:
+        """Lists Toolsets inside a CES v1beta app."""
+        return self._list_paginated(
+            f"/v1beta/{app_name}/toolsets",
+            ("toolsets",),
+            base_url=self._ces_url,
+        )
+
+    def create_ces_toolset(
+        self,
+        app_name: str,
+        payload: dict[str, Any],
+        toolset_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Creates a Toolset inside a CES v1beta app."""
+        params = {"toolsetId": toolset_id} if toolset_id else None
+        return self.request(
+            "POST",
+            f"/v1beta/{app_name}/toolsets",
+            query_params=params,
+            body=payload,
+            base_url=self._ces_url,
+        )

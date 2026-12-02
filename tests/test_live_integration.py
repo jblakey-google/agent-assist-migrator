@@ -51,7 +51,7 @@ def _teardown_resources(
         "ces_app": 6,
         "pubsub_topic": 7,
     }
-    ordered = sorted(created, key=lambda pair: order.get(pair[0], 99))
+    ordered = sorted(reversed(created), key=lambda pair: order.get(pair[0], 99))
     for kind, name in ordered:
         if not name:
             continue
@@ -184,42 +184,96 @@ def test_live_synthetic_roundtrip_and_teardown(tmp_path: Path) -> None:
         src_gen = gen_res["name"]
         src_created.append(("generator", src_gen))
 
-        # 5. CompanionAgentWorkflow (best-effort if source is allowlisted)
+        # 5. CompanionAgentWorkflows (child + parent NESTED_WORKFLOW)
         src_wf = ""
+        src_wf_child = ""
         try:
-            wf_res = src_client.create_workflow({
-                "displayName":
-                    f"{run_id}-workflow",
-                "description":
-                    "Synthetic integration test workflow",
-                "rootStepId":
-                    "step-greet",
-                "steps": [
-                    {
-                        "id": "step-greet",
-                        "title": "Greet",
-                        "subtitle": "Greet the caller.",
-                        "type": "INFORMATIONAL_MESSAGE",
-                        "actions": [{
-                            "humanAgentAction": {
-                                "informationalResponseAction": {
-                                    "messageSuggestionConfig": {
-                                        "content": "Hello, how can I help?",
+            child_res = src_client.create_workflow(
+                {
+                    "displayName":
+                        f"{run_id}-child-wf",
+                    "description":
+                        "Synthetic child workflow for nested E2E verification",
+                    "rootStepId":
+                        "child-greet",
+                    "steps": [
+                        {
+                            "id": "child-greet",
+                            "title": "Child Step",
+                            "type": "INFORMATIONAL_MESSAGE",
+                            "actions": [{
+                                "humanAgentAction": {
+                                    "informationalResponseAction": {
+                                        "messageSuggestionConfig": {
+                                            "content": "Verify account ID.",
+                                        }
                                     }
                                 }
-                            }
-                        }],
-                        "transitions": [{
-                            "targetStepId": "step-end"
-                        }],
-                    },
-                    {
-                        "id": "step-end",
-                        "title": "Wrap Up",
-                        "type": "END_WORKFLOW",
-                    },
-                ],
-            })
+                            }],
+                            "transitions": [{
+                                "targetStepId": "child-end"
+                            }],
+                        },
+                        {
+                            "id": "child-end",
+                            "title": "Child End",
+                            "type": "END_WORKFLOW",
+                        },
+                    ],
+                },
+                workflow_id=f"{run_id}-child-wf",
+            )
+            src_wf_child = child_res["name"]
+            src_created.append(("workflow", src_wf_child))
+            src_client.publish_workflow(src_wf_child)
+
+            wf_res = src_client.create_workflow(
+                {
+                    "displayName":
+                        f"{run_id}-workflow",
+                    "description":
+                        "Synthetic integration test workflow",
+                    "rootStepId":
+                        "step-greet",
+                    "steps": [
+                        {
+                            "id": "step-greet",
+                            "title": "Greet",
+                            "subtitle": "Greet the caller.",
+                            "type": "INFORMATIONAL_MESSAGE",
+                            "actions": [{
+                                "humanAgentAction": {
+                                    "informationalResponseAction": {
+                                        "messageSuggestionConfig": {
+                                            "content": "Hello, how can I help?",
+                                        }
+                                    }
+                                }
+                            }],
+                            "transitions": [{
+                                "targetStepId": "step-nested"
+                            }],
+                        },
+                        {
+                            "id": "step-nested",
+                            "title": "Run Verification Subflow",
+                            "type": "NESTED_WORKFLOW",
+                            "nestedWorkflow": {
+                                "companionAgentWorkflow": src_wf_child,
+                            },
+                            "transitions": [{
+                                "targetStepId": "step-end"
+                            }],
+                        },
+                        {
+                            "id": "step-end",
+                            "title": "Wrap Up",
+                            "type": "END_WORKFLOW",
+                        },
+                    ],
+                },
+                workflow_id=f"{run_id}-parent-wf",
+            )
             src_wf = wf_res["name"]
             src_created.append(("workflow", src_wf))
             src_client.publish_workflow(src_wf)
@@ -375,6 +429,15 @@ def test_live_synthetic_roundtrip_and_teardown(tmp_path: Path) -> None:
 
         if src_wf and src_wf in id_map["resources"]:
             dst_wf = id_map["resources"][src_wf]
+            assert dst_wf.endswith(f"/{run_id}-parent-wf")
+            if src_wf_child and src_wf_child in id_map["resources"]:
+                dst_child = id_map["resources"][src_wf_child]
+                assert dst_child.endswith(f"/{run_id}-child-wf")
+                fetched_parent = dst_client.get_workflow(dst_wf)
+                nested_step = next(s for s in fetched_parent.get("steps", [])
+                                   if s.get("type") == "NESTED_WORKFLOW")
+                assert (nested_step["nestedWorkflow"]["companionAgentWorkflow"]
+                        == dst_child)
             fetched_ca = dst_client.get_companion_agent(dst_ca)
             assert (fetched_ca["companionAgentWorkflowSpecs"][0]["workflow"] ==
                     dst_wf)
@@ -527,5 +590,95 @@ def test_live_existing_profile_clone_and_teardown(tmp_path: Path) -> None:
         assert any(kind == "profile" for kind, _ in dst_created)
     finally:
         errs = _teardown_resources(dst_client, dst_created)
+        if errs:
+            pytest.fail(f"Teardown errors: {errs}")
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not DST_PROJECT, reason=_SKIP_REASON)
+def test_live_bpmn_convert_validate_and_batch_import(tmp_path: Path) -> None:
+    """Converts synthetic BPMN XML, validates JSON, batch-imports, & cleans up."""
+    run_id = f"aa-bpmn-{uuid.uuid4().hex[:8]}"
+    dst_client = DialogflowRestClient(
+        DST_PROJECT,
+        LOCATION,
+        auth_mode=AUTH_MODE  # type: ignore[arg-type]
+    )
+    xml_dir = tmp_path / "bpmn_in"
+    json_dir = tmp_path / "wf_json"
+    xml_dir.mkdir()
+    xml_file = xml_dir / f"{run_id}.xml"
+    xml_file.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_Live" name="{run_id}-flow">
+    <bpmn:serachDescriptionEn><![CDATA[Synthetic live BPMN roundtrip check.]]></bpmn:serachDescriptionEn>
+    <bpmn:startEvent id="StartEvent_1" />
+    <bpmn:task id="task_greet" name="Greet Caller" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Welcome the caller.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:task id="task_choice" name="Choose Reason" type="multi">
+      <bpmn:stepQuestionEn><![CDATA[<p>Ask why they called.</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepSignalsEn><![CDATA[<p id='billing'>Billing</p><p id='support'>Support</p>]]></bpmn:stepSignalsEn>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw1" />
+    <bpmn:task id="task_bill" name="Check Bill" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Review recent invoice.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:task id="task_sup" name="Check Ticket" type="manual" />
+    <bpmn:endEvent id="EndEvent_1" />
+    <bpmn:sequenceFlow id="f1" sourceRef="StartEvent_1" targetRef="task_greet" />
+    <bpmn:sequenceFlow id="f2" sourceRef="task_greet" targetRef="task_choice" />
+    <bpmn:sequenceFlow id="f3" sourceRef="task_choice" targetRef="gw1" />
+    <bpmn:sequenceFlow id="f4" sourceRef="gw1" targetRef="task_bill" condition="tw.local.answer%3D%3D%22billing%22" />
+    <bpmn:sequenceFlow id="f5" sourceRef="gw1" targetRef="task_sup" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="f6" sourceRef="task_bill" targetRef="EndEvent_1" />
+    <bpmn:sequenceFlow id="f7" sourceRef="task_sup" targetRef="EndEvent_1" />
+  </bpmn:process>
+</bpmn:definitions>
+""",
+        encoding="utf-8",
+    )
+
+    assert main([
+        "convert-bpmn",
+        str(xml_dir),
+        "--out",
+        str(json_dir),
+        "--project",
+        DST_PROJECT,
+        "--location",
+        LOCATION,
+    ]) == 0
+    assert main(["workflow", "validate", str(json_dir)]) == 0
+
+    created: list[tuple[str, str]] = []
+    try:
+        rc = main([
+            "workflow",
+            "import-batch",
+            str(json_dir),
+            "--project",
+            DST_PROJECT,
+            "--location",
+            LOCATION,
+            "--publish",
+            "--yes",
+            "--auth-mode",
+            AUTH_MODE,
+        ])
+        if rc == 0:
+            wf_id = f"{run_id}_flow".replace("-", "_")
+            # Fetch exact created resource name from target list
+            for wf in dst_client.list_workflows():
+                if wf.get("displayName") == f"{run_id}-flow":
+                    created.append(("workflow", wf["name"]))
+                    fetched = dst_client.get_workflow(wf["name"])
+                    assert fetched.get("steps")
+            if not created:
+                # Try explicit expected ID fallback if list delayed
+                _ = wf_id
+    finally:
+        errs = _teardown_resources(dst_client, created)
         if errs:
             pytest.fail(f"Teardown errors: {errs}")

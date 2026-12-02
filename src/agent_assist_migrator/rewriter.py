@@ -91,6 +91,11 @@ _INTERNAL_DF_RE = re.compile(
     r"(?:conversationProfiles|companionAgents|companionAgentWorkflows|"
     r"generators|tools|knowledgeBases)/")
 
+_WORKFLOW_NAME_RE = re.compile(
+    r"projects/[^/]+/locations/[^/]+/companionAgentWorkflows/[A-Za-z0-9_-]+")
+
+_INLINE_TOOL_TAG_RE = re.compile(r"\{@TOOL:\s*([^}]+?)\s*\}")
+
 
 def expand_env_vars(value: str) -> str:
     """Expands ``${VAR_NAME}`` placeholders using ``os.environ``.
@@ -134,13 +139,12 @@ def get_resource_location(resource_name: str) -> Optional[str]:
 def extract_ces_app_names(obj: Any) -> list[str]:
     """Finds unique CES app resource names referenced inside any JSON tree."""
     found: set[str] = set()
-    ces_re = re.compile(r"(projects/[^/]+/locations/[^/]+/apps/[^/]+)(?:/|$)")
+    ces_re = re.compile(
+        r"(projects/[^/]+/locations/[^/]+/apps/[^/\s}\"']+)(?:/|\b|$)")
 
     def _walk(node: Any) -> None:
         if isinstance(node, str):
-            m = ces_re.match(node)
-            if m:
-                found.add(m.group(1))
+            found.update(ces_re.findall(node))
         elif isinstance(node, dict):
             for v in node.values():
                 _walk(v)
@@ -165,6 +169,91 @@ def _walk_strings(node: Any, path: str = "") -> list[tuple[str, str]]:
         for idx, item in enumerate(node):
             results.extend(_walk_strings(item, f"{path}[{idx}]"))
     return results
+
+
+def _classify_reference(val: str) -> Optional[str]:
+    """Returns the external reference kind for ``val``, or None."""
+    for kind, pattern in _RESOURCE_PATTERNS:
+        if pattern.match(val):
+            return kind
+    return None
+
+
+def extract_nested_workflow_refs(workflow: dict[str, Any]) -> set[str]:
+    """Extracts child workflow resource names from ``NESTED_WORKFLOW`` steps."""
+    refs: set[str] = set()
+    for step in workflow.get("steps", []) or []:
+        if not isinstance(step, dict):
+            continue
+        nested = (step.get("nestedWorkflow") or step.get("nested_workflow"))
+        if isinstance(nested, dict):
+            child = (nested.get("companionAgentWorkflow") or
+                     nested.get("companion_agent_workflow"))
+            if isinstance(child, str) and child:
+                refs.add(child)
+    for _, val in _walk_strings(workflow.get("steps", [])):
+        refs.update(_WORKFLOW_NAME_RE.findall(val))
+    own_name = workflow.get("name", "")
+    refs.discard(own_name)
+    return refs
+
+
+def sort_workflows_topologically(
+    workflows: list[dict[str, Any]],) -> list[dict[str, Any]]:
+    """Orders CompanionAgentWorkflows so child workflows appear before parents.
+
+    Args:
+        workflows: List of workflow resource dictionaries.
+
+    Returns:
+        Topologically ordered list preserving input order for ties and
+        deterministically breaking unexpected cycles.
+    """
+    if len(workflows) <= 1:
+        return list(workflows)
+
+    by_name: dict[str, int] = {}
+    for idx, wf in enumerate(workflows):
+        name = wf.get("name", "")
+        if isinstance(name, str) and name and name not in by_name:
+            by_name[name] = idx
+
+    # deps[parent_idx] = set of child indices inside this list
+    deps: dict[int, set[int]] = {i: set() for i in range(len(workflows))}
+    dependents: dict[int, list[int]] = {i: [] for i in range(len(workflows))}
+    for idx, wf in enumerate(workflows):
+        for child_name in extract_nested_workflow_refs(wf):
+            child_idx = by_name.get(child_name)
+            if child_idx is not None and child_idx != idx:
+                if child_idx not in deps[idx]:
+                    deps[idx].add(child_idx)
+                    dependents[child_idx].append(idx)
+
+    remaining = set(range(len(workflows)))
+    ordered: list[dict[str, Any]] = []
+    while remaining:
+        ready = sorted(i for i in remaining if not deps[i])
+        if not ready:
+            # Break cycle cleanly by picking lowest remaining original index.
+            ready = [min(remaining)]
+        chosen = ready[0]
+        remaining.remove(chosen)
+        ordered.append(workflows[chosen])
+        for parent_idx in dependents[chosen]:
+            deps[parent_idx].discard(chosen)
+
+    return ordered
+
+
+def resolve_non_colliding_id(base_id: str, existing_ids: set[str]) -> str:
+    """Returns ``base_id`` or ``{base_id}-copyN`` unused in ``existing_ids``."""
+    clean = (base_id or "resource").strip() or "resource"
+    if clean not in existing_ids:
+        return clean
+    idx = 1
+    while f"{clean}-copy{idx}" in existing_ids:
+        idx += 1
+    return f"{clean}-copy{idx}"
 
 
 def extract_external_references(
@@ -206,33 +295,45 @@ def extract_external_references(
     for res in all_resources:
         owner = res.get("name") or get_display_name(res)
         for field_path, val in _walk_strings(res):
-            if field_path == "name" or _INTERNAL_DF_RE.match(val):
+            if field_path == "name":
                 continue
-            for kind, pattern in _RESOURCE_PATTERNS:
-                if pattern.match(val):
-                    if kind == "ces_app" and val in bundled_ces_apps:
-                        continue
-                    key = (kind, val, owner)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    suggested = None
-                    if target_project:
-                        suggested = rewrite_reference_string(
-                            val,
-                            src_project=src_project,
-                            src_location=src_location,
-                            dst_project=target_project,
-                            dst_location=target_location or src_location,
-                        )
-                    refs.append(
-                        ExternalReference(
-                            kind=kind,
-                            source_name=val,
-                            referenced_by=owner,
-                            suggested_target=suggested,
-                        ))
-                    break
+            candidates: list[tuple[Optional[str], str]] = []
+            if not _INTERNAL_DF_RE.match(val):
+                kind = _classify_reference(val)
+                if kind is not None:
+                    candidates.append((kind, val))
+            for raw_tag in _INLINE_TOOL_TAG_RE.findall(val):
+                tag_ref = raw_tag.strip()
+                if not tag_ref:
+                    continue
+                tag_kind = _classify_reference(tag_ref) or "inline_tool_tag"
+                candidates.append((tag_kind, tag_ref))
+
+            for kind, target_val in candidates:
+                if kind is None:
+                    continue
+                if kind == "ces_app" and target_val in bundled_ces_apps:
+                    continue
+                key = (kind, target_val, owner)
+                if key in seen:
+                    continue
+                seen.add(key)
+                suggested = None
+                if target_project:
+                    suggested = rewrite_reference_string(
+                        target_val,
+                        src_project=src_project,
+                        src_location=src_location,
+                        dst_project=target_project,
+                        dst_location=target_location or src_location,
+                    )
+                refs.append(
+                    ExternalReference(
+                        kind=kind,
+                        source_name=target_val,
+                        referenced_by=owner,
+                        suggested_target=suggested,
+                    ))
 
     refs.sort(key=lambda r: (r.kind, r.source_name, r.referenced_by))
     return refs
@@ -400,6 +501,166 @@ def rewrite_resource_payload(
     return rewritten
 
 
+_SENTINEL = object()
+
+
+def _get_dot_path(root: dict[str, Any], dot_path: str) -> Any:
+    """Gets a nested value by dot-path, returning ``_SENTINEL`` if missing."""
+    cur: Any = root
+    for part in [p for p in dot_path.split(".") if p]:
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return _SENTINEL
+    return cur
+
+
+def _delete_dot_path(root: dict[str, Any], dot_path: str) -> None:
+    """Deletes a nested dictionary key by dot-path if present."""
+    parts = [p for p in dot_path.split(".") if p]
+    if not parts:
+        return
+    cur: Any = root
+    for part in parts[:-1]:
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return
+    if isinstance(cur, dict):
+        cur.pop(parts[-1], None)
+
+
+def apply_preserve_target_fields(
+    desired: dict[str, Any],
+    existing: dict[str, Any],
+    preserve_fields: list[str],
+) -> None:
+    """Copies ``preserve_fields`` from ``existing`` onto ``desired``."""
+    for dot_path in preserve_fields:
+        existing_val = _get_dot_path(existing, dot_path)
+        if existing_val is _SENTINEL:
+            _delete_dot_path(desired, dot_path)
+        else:
+            _set_dot_path(desired, dot_path, copy.deepcopy(existing_val))
+
+
+def detect_residual_references(
+    payload: dict[str, Any],
+    src_project: str,
+    dst_project: str,
+    bundled_ces_apps: Optional[set[str]] = None,
+    mapping: Optional[MappingConfig] = None,
+) -> list[tuple[str, str, str]]:
+    """Finds residual source-project paths or unresolved ``{@TOOL: ...}`` tags.
+
+    Returns:
+        List of ``(code, json_path, message)`` tuples.
+    """
+    findings: list[tuple[str, str, str]] = []
+    mapped_ces = set(bundled_ces_apps or ())
+    if mapping:
+        mapped_ces.update(mapping.ces_app_map.keys())
+        mapped_ces.update(mapping.ces_app_map.values())
+
+    for field_path, val in _walk_strings(payload):
+        for raw_tag in _INLINE_TOOL_TAG_RE.findall(val):
+            tag_ref = raw_tag.strip()
+            if src_project and src_project != dst_project:
+                if f"projects/{src_project}/" in tag_ref:
+                    findings.append((
+                        "UNRESOLVED_TOOL_TAG",
+                        field_path,
+                        f"Inline tool tag '{{@TOOL: {tag_ref}}}' still "
+                        f"references source project '{src_project}'.",
+                    ))
+                    continue
+            if not tag_ref.startswith("projects/") and not (
+                    mapping and (tag_ref in mapping.resource_map or
+                                 tag_ref in mapping.string_replacements)):
+                findings.append((
+                    "UNRESOLVED_TOOL_TAG",
+                    field_path,
+                    f"Inline tool tag '{{@TOOL: {tag_ref}}}' is not a full "
+                    "resource name and has no mapping entry.",
+                ))
+
+        if (src_project and src_project != dst_project and
+                f"projects/{src_project}/" in val):
+            findings.append((
+                "RESIDUAL_SOURCE_PROJECT_REF",
+                field_path,
+                f"Field '{field_path}' still references source project "
+                f"'{src_project}': {val!r}",
+            ))
+    return findings
+
+
+def clear_unresolved_references(
+    payload: Any,
+    src_project: str,
+    dst_project: str,
+    mapping: Optional[MappingConfig] = None,
+) -> list[str]:
+    """Strips unresolved source-project refs and unmapped ``{@TOOL}`` tags.
+
+    Returns:
+        Descriptions of cleared fields/tags for warning reporting.
+    """
+    cleared: list[str] = []
+
+    def _clean(node: Any, path: str = "") -> Any:
+        if isinstance(node, str):
+            out = node
+
+            def _replace_tag(match: re.Match[str]) -> str:
+                tag_ref = match.group(1).strip()
+                has_src = (src_project and src_project != dst_project and
+                           f"projects/{src_project}/" in tag_ref)
+                unmapped_short = (
+                    not tag_ref.startswith("projects/") and
+                    not (mapping and (tag_ref in mapping.resource_map or
+                                      tag_ref in mapping.string_replacements)))
+                if has_src or unmapped_short:
+                    label = path or "<str>"
+                    cleared.append(f"{label}: {{@TOOL: {tag_ref}}}")
+                    return tag_ref.split("/")[-1]
+                return match.group(0)
+
+            out = _INLINE_TOOL_TAG_RE.sub(_replace_tag, out)
+            if (src_project and src_project != dst_project and
+                    f"projects/{src_project}/" in out and
+                    out.startswith("projects/")):
+                label = path or "<str>"
+                cleared.append(f"{label}: {out}")
+                return ""
+            return out
+        if isinstance(node, dict):
+            new_dict: dict[str, Any] = {}
+            for k, v in node.items():
+                sub = f"{path}.{k}" if path else k
+                cleaned_val = _clean(v, sub)
+                if isinstance(v, str) and v and cleaned_val == "":
+                    # Omit empty cleared resource reference string fields.
+                    continue
+                new_dict[k] = cleaned_val
+            return new_dict
+        if isinstance(node, list):
+            new_list: list[Any] = []
+            for idx, item in enumerate(node):
+                cleaned_item = _clean(item, f"{path}[{idx}]")
+                if isinstance(item, str) and item and cleaned_item == "":
+                    continue
+                new_list.append(cleaned_item)
+            return new_list
+        return node
+
+    result = _clean(payload)
+    if isinstance(payload, dict) and isinstance(result, dict):
+        payload.clear()
+        payload.update(result)
+    return cleared
+
+
 def compute_update_mask(payload: dict[str, Any]) -> list[str]:
     """Computes a sorted Google FieldMask list from top-level mutable keys."""
     return sorted(k for k in payload.keys() if k not in READ_ONLY_FIELDS)
@@ -410,6 +671,8 @@ def detect_preflight_warnings(
     target_project: str,
     target_location: str,
     mapping: Optional[MappingConfig] = None,
+    strict_refs: bool = False,
+    allow_unresolved_refs: bool = False,
 ) -> list[BundleWarning]:
     """Inspects a bundle for redacted secrets, region mismatches, and gaps.
 
@@ -418,6 +681,10 @@ def detect_preflight_warnings(
         target_project: Destination GCP project ID.
         target_location: Destination GCP location.
         mapping: Optional environment mapping overrides.
+        strict_refs: If True, escalate unmapped external references and
+            unresolved ``{@TOOL: ...}`` tags to errors.
+        allow_unresolved_refs: If True, keep unresolved references as warnings
+            (to be cleared at import time).
 
     Returns:
         List of ``BundleWarning`` advisories.
@@ -464,6 +731,9 @@ def detect_preflight_warnings(
                                 "'${ENV_VAR}')."),
                         ))
 
+    strict_sev = "error" if (strict_refs and
+                             not allow_unresolved_refs) else "warning"
+
     # 2. Check Knowledge Base GCS URIs
     for kb_entry in bundle.knowledge_bases:
         kb_name = kb_entry.knowledge_base.get("name") or get_display_name(
@@ -483,7 +753,7 @@ def detect_preflight_warnings(
                         src_project != target_project):
                     warnings.append(
                         BundleWarning(
-                            severity="warning",
+                            severity=strict_sev,
                             resource_name=doc.get("name") or kb_name,
                             code="SOURCE_GCS_URI",
                             message=(
@@ -507,6 +777,7 @@ def detect_preflight_warnings(
             ref.source_name.split("/")[:6]) in bundled_ces_apps)
         mapped = (
             in_bundled_ces or ref.source_name in mapping.resource_map or
+            ref.source_name in mapping.string_replacements or
             any(ref.source_name == app or ref.source_name.startswith(f"{app}/")
                 for app in mapping.ces_app_map))
         target_ref = rewrite_reference_string(
@@ -529,10 +800,20 @@ def detect_preflight_warnings(
                              f"location '{ref_loc}', which differs from target "
                              f"location '{target_location}'."),
                 ))
-        if not mapped and src_project != target_project:
+        if ref.kind == "inline_tool_tag" and not mapped:
             warnings.append(
                 BundleWarning(
-                    severity="warning",
+                    severity=strict_sev,
+                    resource_name=ref.referenced_by,
+                    code="UNRESOLVED_TOOL_TAG",
+                    message=(f"Inline tool tag '{{@TOOL: {ref.source_name}}}' "
+                             "could not be resolved; add a mapping in "
+                             "mapping.json or pass --allow-unresolved-refs."),
+                ))
+        elif not mapped and src_project != target_project:
+            warnings.append(
+                BundleWarning(
+                    severity=strict_sev,
                     resource_name=ref.referenced_by,
                     code="UNMAPPED_EXTERNAL_REF",
                     message=

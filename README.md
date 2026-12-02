@@ -12,8 +12,8 @@ Built to bridge environments (e.g. `dev -> staging -> prod`) with topological de
 
 1. **Knowledge Bases & Documents** (`projects/*/locations/*/knowledgeBases/*` + `/documents/*`)
 2. **Dialogflow Tools** (`projects/*/locations/*/tools/*`, preserves `toolId` when `--preserve-ids` is enabled)
-3. **CES Apps** *(optional via `--include-ces-apps`)* (`ces.googleapis.com/v1beta` `exportApp` / `importApp`)
-4. **Companion Agent Workflows** (`projects/*/locations/*/companionAgentWorkflows/*`, best-effort on allowlisted projects; gracefully skipped with a warning if target returns `404 UNIMPLEMENTED`)
+3. **CES Apps** *(optional via `--include-ces-apps`, `--add-missing-tools`)* (`ces.googleapis.com/v1beta` `exportApp` / `importApp` + missing `tools`/`toolsets`)
+4. **Companion Agent Workflows** (`projects/*/locations/*/companionAgentWorkflows/*`, preserves `companionAgentWorkflowId`, topologically sorts & publishes `NESTED_WORKFLOW` children before parents, gracefully skipped with a warning if target returns `404 UNIMPLEMENTED`)
 5. **Generators** (`projects/*/locations/*/generators/*`, preserves `generatorId`)
 6. **Companion Agents** (`projects/*/locations/*/companionAgents/*`, preserves `companionAgentId`)
 7. **Conversation Profiles** (`projects/*/locations/*/conversationProfiles/*`, matched by `displayName` or `mapping.json` since the API assigns new profile IDs on creation)
@@ -149,8 +149,17 @@ aa-migrate migrate \
   --target-project my-staging-project \
   --target-location us \
   --profile 12345678-abcd-efgh-ijkl-1234567890ab \
+  --strict-refs \
+  --preserve-target-fields notificationConfig.topic \
   --dry-run
 ```
+
+#### Additional Promotion & Workflow Commands
+
+- **Standalone selection & workflow views**: pass `--workflow`, `--companion-agent`, `--generator`, or `--tool` with `--workflow-version DRAFT|LIVE` on `export` / `migrate`.
+- **Plan drift guard & collision naming**: save a plan via `aa-migrate plan ... --out plan.json` and enforce exact target parity with `aa-migrate import ... --plan-file plan.json`. Using `--on-conflict create-new` allocates `{id}-copy1`, `{id}-copy2`, ... on ID-preserving resources.
+- **Structured Workflow JSON Schema, Validation & Batch Import**: see [docs/workflow-schema.md](docs/workflow-schema.md), validate JSON files via `aa-migrate workflow validate ./workflows/`, and batch-import with optional agent attachment via `aa-migrate workflow import-batch ./workflows/ --project my-staging-project --publish --companion-agent my-ca --yes`.
+- **BPMN 2.0 XML Conversion**: deterministically convert legacy BPMN `.xml` flows into validated CA workflow JSON via `aa-migrate convert-bpmn ./bpmn/ --out ./workflows/ --project my-staging-project [--tool-map tool_map.json]`.
 
 ---
 

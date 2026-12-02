@@ -8,19 +8,27 @@ from agent_assist_migrator.client import ApiError, DialogflowRestClient
 from agent_assist_migrator.models import (
     ConfigBundle,
     ConflictPolicy,
+    ID_PRESERVING_TYPES,
     IdMap,
     IMPORT_ORDER,
     MappingConfig,
     ResourceType,
 )
-from agent_assist_migrator.planner import TargetInventory
+from agent_assist_migrator.planner import (
+    find_missing_ces_children,
+    ordered_items_for_type,
+    TargetInventory,
+)
 from agent_assist_migrator.rewriter import (
+    apply_preserve_target_fields,
     canonicalize_for_diff,
+    clear_unresolved_references,
     compute_update_mask,
     diff_dicts,
     get_display_name,
     get_resource_id,
     get_resource_location,
+    resolve_non_colliding_id,
     rewrite_resource_payload,
     strip_unsupported_profile_features,
 )
@@ -32,9 +40,11 @@ def _create_resource(
     payload: dict[str, Any],
     source_item: dict[str, Any],
     preserve_ids: bool,
+    chosen_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Dispatches resource creation to the appropriate REST endpoint."""
-    src_id = get_resource_id(source_item) if preserve_ids else None
+    src_id = (chosen_id if chosen_id is not None else
+              (get_resource_id(source_item) if preserve_ids else None))
     if rtype == ResourceType.KNOWLEDGE_BASE:
         return client.create_knowledge_base(payload)
     if rtype == ResourceType.TOOL:
@@ -49,7 +59,7 @@ def _create_resource(
             app_id=src_id or None,
         )
     if rtype == ResourceType.COMPANION_AGENT_WORKFLOW:
-        return client.create_workflow(payload)
+        return client.create_workflow(payload, workflow_id=src_id or None)
     if rtype == ResourceType.GENERATOR:
         return client.create_generator(payload, generator_id=src_id or None)
     if rtype == ResourceType.COMPANION_AGENT:
@@ -151,6 +161,79 @@ def _sync_knowledge_base_documents(
         })
 
 
+def _sync_ces_missing_children(
+    client: DialogflowRestClient,
+    source_app: dict[str, Any],
+    target_app_name: str,
+    src_project: str,
+    src_location: str,
+    mapping: MappingConfig,
+    id_map: IdMap,
+) -> bool:
+    """Adds missing CES tools/toolsets into an existing target CES app."""
+    missing_tools, missing_toolsets = find_missing_ces_children(
+        source_app, target_app_name, client)
+    if not missing_tools and not missing_toolsets:
+        return False
+
+    loc = get_resource_location(target_app_name) or client.location
+    ces_client = (client if loc == client.location else client.for_scope(
+        client.project_id, loc))
+    for tool in missing_tools:
+        t_id = get_resource_id(tool) or None
+        t_payload = rewrite_resource_payload(
+            tool,
+            src_project=src_project,
+            src_location=src_location,
+            dst_project=client.project_id,
+            dst_location=loc,
+            id_map=id_map.resources,
+            mapping=mapping,
+            strip_readonly=True,
+        )
+        created = ces_client.create_ces_tool(target_app_name,
+                                             t_payload,
+                                             tool_id=t_id)
+        src_t = tool.get("name", "")
+        tgt_t = created.get("name", "")
+        if src_t and tgt_t:
+            id_map.resources[src_t] = tgt_t
+        id_map.applied.append({
+            "type": "ces_tool",
+            "operation": "CREATE",
+            "source": src_t,
+            "target": tgt_t,
+            "display_name": get_display_name(tool),
+        })
+    for ts in missing_toolsets:
+        ts_id = get_resource_id(ts) or None
+        ts_payload = rewrite_resource_payload(
+            ts,
+            src_project=src_project,
+            src_location=src_location,
+            dst_project=client.project_id,
+            dst_location=loc,
+            id_map=id_map.resources,
+            mapping=mapping,
+            strip_readonly=True,
+        )
+        created = ces_client.create_ces_toolset(target_app_name,
+                                                ts_payload,
+                                                toolset_id=ts_id)
+        src_ts = ts.get("name", "")
+        tgt_ts = created.get("name", "")
+        if src_ts and tgt_ts:
+            id_map.resources[src_ts] = tgt_ts
+        id_map.applied.append({
+            "type": "ces_toolset",
+            "operation": "CREATE",
+            "source": src_ts,
+            "target": tgt_ts,
+            "display_name": get_display_name(ts),
+        })
+    return True
+
+
 def import_bundle(
     bundle: ConfigBundle,
     target_client: DialogflowRestClient,
@@ -160,6 +243,9 @@ def import_bundle(
     strip_unsupported_features: bool = False,
     mapping: Optional[MappingConfig] = None,
     inventory: Optional[TargetInventory] = None,
+    allow_unresolved_refs: bool = False,
+    preserve_target_fields: Optional[list[str]] = None,
+    add_missing_tools: bool = False,
 ) -> IdMap:
     """Imports a ``ConfigBundle`` into a target project/location.
 
@@ -170,12 +256,15 @@ def import_bundle(
         bundle: Bundle to import.
         target_client: Authenticated REST client for destination project.
         conflict_policy: Handling for existing resources in target.
-        preserve_ids: Whether to preserve resource IDs for supported types
-            (Tools, Generators, CompanionAgents).
+        preserve_ids: Whether to preserve resource IDs for supported types.
         publish_workflows: If True, publishes imported/updated
-            CompanionAgentWorkflows via ``:publish``.
+            CompanionAgentWorkflows via ``:publish`` (children before parents).
+        strip_unsupported_features: Omit non-portable profile features.
         mapping: Optional environment mapping overrides.
         inventory: Optional pre-fetched target inventory.
+        allow_unresolved_refs: Clear unresolved external refs/``{@TOOL}`` tags.
+        preserve_target_fields: Field dot-paths preserved from target on update.
+        add_missing_tools: Add missing tools/toolsets into existing CES apps.
 
     Returns:
         An ``IdMap`` recording every source->target mapping and applied action.
@@ -191,16 +280,8 @@ def import_bundle(
         for e in bundle.knowledge_bases
     }
 
-    items_by_type: dict[ResourceType, list[dict[str, Any]]] = {
-        ResourceType.KNOWLEDGE_BASE: [
-            e.knowledge_base for e in bundle.knowledge_bases
-        ],
-        ResourceType.TOOL: bundle.tools,
-        ResourceType.CES_APP: bundle.ces_apps,
-        ResourceType.COMPANION_AGENT_WORKFLOW: bundle.workflows,
-        ResourceType.GENERATOR: bundle.generators,
-        ResourceType.COMPANION_AGENT: bundle.companion_agents,
-        ResourceType.CONVERSATION_PROFILE: bundle.profiles,
+    items_by_type = {
+        rtype: ordered_items_for_type(bundle, rtype) for rtype in IMPORT_ORDER
     }
     needed_types = {rtype for rtype, items in items_by_type.items() if items}
     ces_locations = {
@@ -212,6 +293,14 @@ def import_bundle(
         needed_types=needed_types,
         ces_locations=ces_locations or None,
     )
+
+    existing_ids_by_type: dict[ResourceType, set[str]] = {
+        rt: {
+            get_resource_id(c)
+            for c in target_inv.by_type.get(rt, [])
+            if get_resource_id(c)
+        } for rt in IMPORT_ORDER
+    }
 
     id_map = IdMap(
         source_project=src_project,
@@ -261,6 +350,20 @@ def import_bundle(
                 mapping=mapping,
                 strip_readonly=True,
             )
+            if allow_unresolved_refs:
+                cleared = clear_unresolved_references(
+                    payload,
+                    src_project=src_project,
+                    dst_project=dst_project,
+                    mapping=mapping,
+                )
+                if cleared:
+                    id_map.warnings.append({
+                        "code":
+                            "UNRESOLVED_REFS_CLEARED",
+                        "message": (f"Cleared {len(cleared)} unresolved ref(s) "
+                                    f"from '{display}'."),
+                    })
             if (strip_unsupported_features and
                     rtype == ResourceType.CONVERSATION_PROFILE):
                 removed = strip_unsupported_profile_features(payload)
@@ -278,8 +381,7 @@ def import_bundle(
                 if src_name and target_name:
                     id_map.resources[src_name] = target_name
 
-                if (conflict_policy == ConflictPolicy.SKIP or
-                        rtype == ResourceType.CES_APP):
+                if conflict_policy == ConflictPolicy.SKIP:
                     id_map.applied.append({
                         "type": rtype.value,
                         "operation": "SKIP",
@@ -300,10 +402,35 @@ def import_bundle(
                         )
                     continue
 
+                if rtype == ResourceType.CES_APP:
+                    ces_updated = False
+                    if add_missing_tools:
+                        ces_updated = _sync_ces_missing_children(
+                            target_client,
+                            item,
+                            target_name,
+                            src_project,
+                            src_location,
+                            mapping,
+                            id_map,
+                        )
+                    id_map.applied.append({
+                        "type": rtype.value,
+                        "operation": "UPDATE" if ces_updated else "SKIP",
+                        "source": src_name,
+                        "target": target_name,
+                        "display_name": display,
+                    })
+                    continue
+
                 existing_for_diff = existing
                 if (rtype == ResourceType.COMPANION_AGENT_WORKFLOW and
                         target_name and "steps" not in existing):
                     existing_for_diff = target_client.get_workflow(target_name)
+
+                if preserve_target_fields:
+                    apply_preserve_target_fields(payload, existing_for_diff,
+                                                 preserve_target_fields)
 
                 desired_norm = canonicalize_for_diff(
                     payload,
@@ -371,12 +498,22 @@ def import_bundle(
                         conflict_policy,
                     )
             else:
+                chosen_id: Optional[str] = None
+                src_id = get_resource_id(item)
+                if preserve_ids and src_id and (rtype in ID_PRESERVING_TYPES or
+                                                rtype == ResourceType.CES_APP):
+                    chosen_id = (resolve_non_colliding_id(
+                        src_id, existing_ids_by_type[rtype]) if conflict_policy
+                                 == ConflictPolicy.CREATE_NEW else src_id)
+                    existing_ids_by_type[rtype].add(chosen_id)
+
                 created = _create_resource(
                     target_client,
                     rtype,
                     payload,
                     item,
                     preserve_ids=preserve_ids,
+                    chosen_id=chosen_id,
                 )
                 target_name = created.get("name", "")
                 if src_name and target_name:

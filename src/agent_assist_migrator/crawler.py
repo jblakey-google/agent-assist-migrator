@@ -18,7 +18,9 @@ from agent_assist_migrator.rewriter import (
     detect_preflight_warnings,
     extract_ces_app_names,
     extract_external_references,
+    extract_nested_workflow_refs,
     get_resource_location,
+    sort_workflows_topologically,
 )
 
 _WORKFLOW_NAME_RE = re.compile(r"projects/[^/\s\"')]+/locations/[^/\s\"')]+"
@@ -87,27 +89,31 @@ def _extract_profile_dependencies(
     return companion_agents, generators, knowledge_bases
 
 
-def _resolve_profile_selection(
-    all_profiles: list[dict[str, Any]],
+def _resolve_selectors(
+    items: list[dict[str, Any]],
     selectors: list[str],
+    kind_label: str,
 ) -> list[dict[str, Any]]:
-    """Matches user profile selectors by full name, ID, or displayName."""
+    """Matches selectors by full name, ID, displayName, or description."""
     selected: list[dict[str, Any]] = []
     seen_names: set[str] = set()
     for sel in selectors:
         matches = [
-            p for p in all_profiles if p.get("name") == sel or p.get(
-                "name", "").split("/")[-1] == sel or p.get("displayName") == sel
+            item for item in items if item.get("name") == sel or
+            item.get("name", "").split("/")[-1] == sel or
+            item.get("displayName") == sel or item.get("display_name") == sel or
+            (not item.get("displayName") and not item.get("display_name") and
+             item.get("description") == sel)
         ]
         if not matches:
             raise ValueError(
-                f"ConversationProfile selector {sel!r} did not match any "
-                "profile in source project/location.")
-        for m in matches:
-            name = m.get("name", "")
+                f"{kind_label} selector {sel!r} did not match any resource in "
+                "source project/location.")
+        for match in matches:
+            name = match.get("name", "")
             if name not in seen_names:
                 seen_names.add(name)
-                selected.append(m)
+                selected.append(match)
     return selected
 
 
@@ -118,6 +124,11 @@ def export_bundle(
     include_workflows: Optional[bool] = None,
     include_ces_apps: bool = False,
     only_types: Optional[set[ResourceType]] = None,
+    workflows: Optional[list[str]] = None,
+    companion_agents: Optional[list[str]] = None,
+    generators: Optional[list[str]] = None,
+    tools: Optional[list[str]] = None,
+    workflow_version: Optional[str] = None,
     client_factory: Optional[Callable[[str, str], DialogflowRestClient]] = None,
 ) -> ConfigBundle:
     """Exports Dialogflow Agent Assist resources into a ``ConfigBundle``.
@@ -134,6 +145,12 @@ def export_bundle(
         include_ces_apps: Whether to also export referenced CES apps via
             ``ces.googleapis.com/v1beta``.
         only_types: Optional subset of resource types to include.
+        workflows: Optional standalone Workflow IDs/names/displayNames.
+        companion_agents: Optional standalone CompanionAgent IDs/names.
+        generators: Optional standalone Generator IDs/names.
+        tools: Optional standalone Tool IDs/names.
+        workflow_version: Optional ``DRAFT`` or ``LIVE`` version view for
+            workflow retrieval.
         client_factory: Optional ``(project, location) -> DialogflowRestClient``
             builder when referenced resources reside in another location.
 
@@ -141,13 +158,18 @@ def export_bundle(
         Populated ``ConfigBundle``.
 
     Raises:
-        ValueError: If neither ``profiles`` nor ``export_all`` is specified, or
-            if a profile selector matches nothing.
+        ValueError: If no root selectors or ``--all``/``--only`` are given, or
+            if a selector matches nothing.
         ApiError: If an essential API call fails.
     """
-    if not profiles and not export_all and not only_types:
+    has_standalone = any(
+        (profiles, workflows, companion_agents, generators, tools))
+    if not has_standalone and not export_all and not only_types:
         raise ValueError(
-            "Specify --profile <id-or-name>, --all, or --only <type>.")
+            "Specify --profile, --workflow, --companion-agent, --generator, "
+            "--tool, --all, or --only.")
+
+    wf_version = workflow_version.upper() if workflow_version else None
 
     def _want(rtype: ResourceType) -> bool:
         return only_types is None or rtype in only_types
@@ -175,10 +197,10 @@ def export_bundle(
     exported_gen_map: dict[str, dict[str, Any]] = {}
     exported_tool_map: dict[str, dict[str, Any]] = {}
     exported_kb_map: dict[str, KnowledgeBaseEntry] = {}
-    exported_workflows: list[dict[str, Any]] = []
+    exported_wf_map: dict[str, dict[str, Any]] = {}
     exported_ces_apps: list[dict[str, Any]] = []
 
-    if export_all or (only_types is not None and not profiles):
+    if export_all or (only_types is not None and not has_standalone):
         if _want(ResourceType.CONVERSATION_PROFILE):
             exported_profiles = client.list_conversation_profiles()
         if _want(ResourceType.COMPANION_AGENT):
@@ -196,23 +218,35 @@ def export_bundle(
                 exported_kb_map[kb["name"]] = KnowledgeBaseEntry(
                     knowledge_base=kb, documents=docs)
     else:
-        all_profiles = client.list_conversation_profiles()
-        selected_profiles = _resolve_profile_selection(all_profiles, profiles or
-                                                       [])
-        if _want(ResourceType.CONVERSATION_PROFILE):
-            exported_profiles = selected_profiles
-
         ca_refs: set[str] = set()
         gen_refs: set[str] = set()
         kb_refs: set[str] = set()
-        for prof in selected_profiles:
-            p_ca, p_gen, p_kb = _extract_profile_dependencies(prof)
-            ca_refs |= p_ca
-            gen_refs |= p_gen
-            kb_refs |= p_kb
+        tool_refs: set[str] = set()
+
+        if profiles:
+            all_profiles = client.list_conversation_profiles()
+            selected_profiles = _resolve_selectors(all_profiles, profiles,
+                                                   "ConversationProfile")
+            if _want(ResourceType.CONVERSATION_PROFILE):
+                exported_profiles = selected_profiles
+            for prof in selected_profiles:
+                p_ca, p_gen, p_kb = _extract_profile_dependencies(prof)
+                ca_refs |= p_ca
+                gen_refs |= p_gen
+                kb_refs |= p_kb
+
+        if companion_agents:
+            all_cas = client.list_companion_agents()
+            selected_cas = _resolve_selectors(all_cas, companion_agents,
+                                              "CompanionAgent")
+            if _want(ResourceType.COMPANION_AGENT):
+                for ca in selected_cas:
+                    exported_ca_map[ca["name"]] = ca
 
         if _want(ResourceType.COMPANION_AGENT):
             for ca_name in sorted(ca_refs):
+                if ca_name in exported_ca_map:
+                    continue
                 try:
                     exported_ca_map[ca_name] = _client_for(
                         ca_name).get_companion_agent(ca_name)
@@ -225,9 +259,21 @@ def export_bundle(
                             message=f"Failed to fetch CompanionAgent: {err}",
                         ))
 
-        tool_refs: set[str] = set()
+        if generators:
+            all_gens = client.list_generators()
+            selected_gens = _resolve_selectors(all_gens, generators,
+                                               "Generator")
+            if _want(ResourceType.GENERATOR):
+                for gen in selected_gens:
+                    exported_gen_map[gen["name"]] = gen
+                    for t in gen.get("tools", []) or []:
+                        if isinstance(t, str) and t:
+                            tool_refs.add(t)
+
         if _want(ResourceType.GENERATOR):
             for gen_name in sorted(gen_refs):
+                if gen_name in exported_gen_map:
+                    continue
                 try:
                     gen_obj = _client_for(gen_name).get_generator(gen_name)
                     exported_gen_map[gen_name] = gen_obj
@@ -243,8 +289,17 @@ def export_bundle(
                             message=f"Failed to fetch Generator: {err}",
                         ))
 
+        if tools:
+            all_tools = client.list_tools()
+            selected_tools = _resolve_selectors(all_tools, tools, "Tool")
+            if _want(ResourceType.TOOL):
+                for tool in selected_tools:
+                    exported_tool_map[tool["name"]] = tool
+
         if _want(ResourceType.TOOL):
             for tool_name in sorted(tool_refs):
+                if tool_name in exported_tool_map:
+                    continue
                 try:
                     exported_tool_map[tool_name] = _client_for(
                         tool_name).get_tool(tool_name)
@@ -278,35 +333,55 @@ def export_bundle(
     if _want(ResourceType.COMPANION_AGENT_WORKFLOW
             ) and include_workflows is not False:
         try:
-            if export_all or (only_types is not None and not profiles):
-                wf_summaries = client.list_workflows()
-                for wf in wf_summaries:
-                    wf_name = wf.get("name", "")
-                    if wf_name:
-                        exported_workflows.append(
-                            _client_for(wf_name).get_workflow(wf_name))
+            wf_queue: list[str] = []
+            if export_all or (only_types is not None and not has_standalone):
+                wf_summaries = client.list_workflows(version_type=wf_version)
+                wf_queue.extend(
+                    wf["name"] for wf in wf_summaries if wf.get("name"))
             else:
-                wf_refs = _extract_workflow_refs(list(exported_ca_map.values()))
-                for wf_name in sorted(wf_refs):
-                    try:
-                        exported_workflows.append(
-                            _client_for(wf_name).get_workflow(wf_name))
-                    except ApiError as err:
-                        if err.is_unimplemented() and include_workflows is None:
-                            raise
-                        warnings.append(
-                            BundleWarning(
-                                severity="warning",
-                                resource_name=wf_name,
-                                code="MISSING_DEPENDENCY",
-                                message=f"Failed to fetch Workflow: {err}",
-                            ))
+                if workflows:
+                    all_wfs = client.list_workflows(version_type=wf_version)
+                    selected_wfs = _resolve_selectors(all_wfs, workflows,
+                                                      "CompanionAgentWorkflow")
+                    wf_queue.extend(
+                        wf["name"] for wf in selected_wfs if wf.get("name"))
+                wf_queue.extend(
+                    sorted(
+                        _extract_workflow_refs(list(exported_ca_map.values()))))
+
+            seen_wf_names: set[str] = set()
+            while wf_queue:
+                wf_name = wf_queue.pop(0)
+                if not wf_name or wf_name in seen_wf_names:
+                    continue
+                seen_wf_names.add(wf_name)
+                try:
+                    wf_obj = _client_for(wf_name).get_workflow(
+                        wf_name, version_type=wf_version)
+                    exported_wf_map[wf_obj.get("name") or wf_name] = wf_obj
+                    for nested_name in sorted(
+                            extract_nested_workflow_refs(wf_obj)):
+                        if nested_name not in seen_wf_names:
+                            wf_queue.append(nested_name)
+                except ApiError as err:
+                    if err.is_unimplemented() and include_workflows is None:
+                        raise
+                    warnings.append(
+                        BundleWarning(
+                            severity="warning",
+                            resource_name=wf_name,
+                            code="MISSING_DEPENDENCY",
+                            message=f"Failed to fetch Workflow: {err}",
+                        ))
             workflows_status = "exported"
         except ApiError as err:
             if err.is_unimplemented() and include_workflows is None:
                 workflows_status = "unavailable"
             else:
                 raise
+
+    exported_workflows = sort_workflows_topologically(
+        sorted(exported_wf_map.values(), key=lambda r: r.get("name", "")))
 
     if include_ces_apps and _want(ResourceType.CES_APP):
         ces_app_names: set[str] = set()
@@ -322,11 +397,23 @@ def export_bundle(
                 ces_client = _client_for(app_name)
                 app_meta = ces_client.get_ces_app(app_name)
                 app_archive = ces_client.export_ces_app(app_name)
+                ces_tools: list[dict[str, Any]] = []
+                ces_toolsets: list[dict[str, Any]] = []
+                try:
+                    ces_tools = ces_client.list_ces_tools(app_name)
+                except ApiError:
+                    ces_tools = []
+                try:
+                    ces_toolsets = ces_client.list_ces_toolsets(app_name)
+                except ApiError:
+                    ces_toolsets = []
                 exported_ces_apps.append({
                     "name": app_name,
                     "displayName": app_meta.get("displayName", ""),
                     "appContent": app_archive.get("appContent", ""),
                     "appUri": app_archive.get("appUri", ""),
+                    "tools": ces_tools,
+                    "toolsets": ces_toolsets,
                 })
             except (ApiError, TimeoutError) as err:
                 warnings.append(
@@ -355,7 +442,7 @@ def export_bundle(
         tools=sorted(exported_tool_map.values(),
                      key=lambda r: r.get("name", "")),
         ces_apps=sorted(exported_ces_apps, key=lambda r: r.get("name", "")),
-        workflows=sorted(exported_workflows, key=lambda r: r.get("name", "")),
+        workflows=exported_workflows,
         generators=sorted(exported_gen_map.values(),
                           key=lambda r: r.get("name", "")),
         companion_agents=sorted(exported_ca_map.values(),

@@ -253,3 +253,219 @@ def test_skip_conflict_policy(fake_store: FakeCloudStore,
                                 dst,
                                 conflict_policy=ConflictPolicy.SKIP)
     assert all(a.operation == ActionOp.SKIP for a in plan.actions)
+
+
+def test_nested_workflow_topological_export_import_and_publish(
+    fake_store: FakeCloudStore,) -> None:
+    fake_store.workflows_allowlisted_projects.add("prod-proj")
+    child_name = ("projects/dev-proj/locations/us/companionAgentWorkflows/"
+                  "wf-child-sub")
+    parent_name = ("projects/dev-proj/locations/us/companionAgentWorkflows/"
+                   "wf-aaa-parent")
+    fake_store.resources[child_name] = {
+        "name": child_name,
+        "displayName": "Child Subflow",
+        "rootStepId": "end",
+        "steps": [{
+            "id": "end",
+            "type": "END_WORKFLOW"
+        }],
+    }
+    fake_store.resources[parent_name] = {
+        "name":
+            parent_name,
+        "displayName":
+            "Parent Flow",
+        "rootStepId":
+            "call_child",
+        "steps": [
+            {
+                "id": "call_child",
+                "type": "NESTED_WORKFLOW",
+                "nestedWorkflow": {
+                    "companionAgentWorkflow": child_name
+                },
+                "transitions": [{
+                    "targetStepId": "done"
+                }],
+            },
+            {
+                "id": "done",
+                "type": "END_WORKFLOW"
+            },
+        ],
+    }
+
+    src = _make_client(fake_store, "dev-proj")
+    dst = _make_client(fake_store, "prod-proj")
+
+    # Standalone --workflow export pulls child recursively despite
+    # lexicographical parent ("wf-aaa-parent") < child ("wf-child-sub").
+    bundle = export_bundle(src, workflows=["wf-aaa-parent"])
+    wf_ids = [wf["name"].split("/")[-1] for wf in bundle.workflows]
+    assert wf_ids == ["wf-child-sub", "wf-aaa-parent"]
+
+    id_map = import_bundle(bundle, dst, publish_workflows=True)
+    expected_child = ("projects/prod-proj/locations/us/"
+                      "companionAgentWorkflows/wf-child-sub")
+    expected_parent = ("projects/prod-proj/locations/us/"
+                       "companionAgentWorkflows/wf-aaa-parent")
+    assert id_map.resources[child_name] == expected_child
+    assert id_map.resources[parent_name] == expected_parent
+    assert fake_store.published_workflows == [expected_child, expected_parent]
+    parent_dst = fake_store.resources[expected_parent]
+    assert (parent_dst["steps"][0]["nestedWorkflow"]["companionAgentWorkflow"]
+            == expected_child)
+
+
+def test_standalone_selectors_and_create_new_collision(
+    fake_store: FakeCloudStore,) -> None:
+    fake_store.workflows_allowlisted_projects.add("prod-proj")
+    src = _make_client(fake_store, "dev-proj")
+    dst = _make_client(fake_store, "prod-proj")
+
+    bundle = export_bundle(
+        src,
+        companion_agents=["ca-sample-en"],
+        generators=["gen-coach-1"],
+        tools=["tool-billing"],
+    )
+    assert len(bundle.profiles) == 0
+    assert len(bundle.companion_agents) == 1
+    assert len(bundle.workflows) == 1
+    assert len(bundle.generators) == 1
+    assert len(bundle.tools) == 1
+
+    import_bundle(bundle, dst, publish_workflows=True)
+    id_map_copy = import_bundle(
+        bundle,
+        dst,
+        conflict_policy=ConflictPolicy.CREATE_NEW,
+    )
+    created_targets = {e["target"] for e in id_map_copy.applied}
+    assert ("projects/prod-proj/locations/us/tools/tool-billing-copy1"
+            in created_targets)
+    assert ("projects/prod-proj/locations/us/companionAgents/"
+            "ca-sample-en-copy1" in created_targets)
+    assert any(
+        t.endswith("-copy1")
+        for t in created_targets
+        if "/workflows/" in t or "/companionAgentWorkflows/" in t)
+
+
+def test_plan_fingerprint_and_drift_detection(fake_store: FakeCloudStore,
+                                              tmp_path: Path) -> None:
+
+    def builder(
+        project_id: str,
+        location: str,
+        auth_mode: str = "auto",
+        quota_project: str | None = None,
+    ) -> DialogflowRestClient:
+        del auth_mode, quota_project
+        return _make_client(fake_store, project_id, location)
+
+    bundle_path = tmp_path / "b.json"
+    plan_path = tmp_path / "plan.json"
+    src = _make_client(fake_store, "dev-proj")
+    save_bundle(export_bundle(src, profiles=["prof-en-1"]), bundle_path)
+
+    assert (main(
+        [
+            "plan",
+            "--bundle",
+            str(bundle_path),
+            "--target-project",
+            "prod-proj",
+            "--out",
+            str(plan_path),
+        ],
+        client_builder=builder,
+    ) == 0)
+    assert plan_path.exists()
+
+    # Mutate target before import to trigger drift detection
+    dst = _make_client(fake_store, "prod-proj")
+    dst.create_tool({
+        "displayName": "Unexpected Extra",
+        "toolKey": "extra"
+    },
+                    tool_id="tool-billing")
+    # CLI exits cleanly with code 1 when plan fingerprint mismatches target state
+    rc = main(
+        [
+            "import",
+            "--bundle",
+            str(bundle_path),
+            "--target-project",
+            "prod-proj",
+            "--plan-file",
+            str(plan_path),
+            "--yes",
+        ],
+        client_builder=builder,
+    )
+    assert rc == 1
+
+
+def test_preserve_target_fields_and_add_missing_ces_tools(
+    fake_store: FakeCloudStore,) -> None:
+    src = _make_client(fake_store, "dev-proj")
+    dst = _make_client(fake_store, "prod-proj")
+
+    # Seed an extra tool & toolset in source CES app and pre-seed target CES app
+    src_app = "projects/dev-proj/locations/us/apps/ces-dev"
+    dst_app = "projects/prod-proj/locations/us/apps/ces-dev"
+    fake_store.resources[f"{src_app}/tools/t-existing"] = {
+        "name": f"{src_app}/tools/t-existing",
+        "displayName": "Existing Tool",
+    }
+    fake_store.resources[f"{src_app}/tools/t-missing"] = {
+        "name": f"{src_app}/tools/t-missing",
+        "displayName": "Missing Tool",
+    }
+    fake_store.resources[f"{src_app}/toolsets/ts-missing"] = {
+        "name": f"{src_app}/toolsets/ts-missing",
+        "displayName": "Missing Toolset",
+    }
+    fake_store.resources[dst_app] = {
+        "name": dst_app,
+        "displayName": "Sample CES Tools"
+    }
+    fake_store.resources[f"{dst_app}/tools/t-existing"] = {
+        "name": f"{dst_app}/tools/t-existing",
+        "displayName": "Existing Tool",
+    }
+
+    bundle = export_bundle(src, profiles=["prof-en-1"], include_ces_apps=True)
+    mapping = MappingConfig(ces_app_map={src_app: dst_app})
+
+    # First import with add_missing_tools adds missing CES tool + toolset
+    id_map = import_bundle(bundle, dst, mapping=mapping, add_missing_tools=True)
+    assert f"{dst_app}/tools/t-missing" in fake_store.resources
+    assert f"{dst_app}/toolsets/ts-missing" in fake_store.resources
+    assert any(e["type"] == "ces_tool" and e["operation"] == "CREATE"
+               for e in id_map.applied)
+
+    # Preserve target notification topic on update
+    target_prof = next(k for k in fake_store.resources if k.startswith(
+        "projects/prod-proj/locations/us/conversationProfiles/"))
+    fake_store.resources[target_prof]["notificationConfig"] = {
+        "topic": "projects/prod-proj/topics/prod-custom-topic",
+        "messageFormat": "JSON",
+    }
+    # Modify languageCode in source so an update is triggered on matched profile
+    fake_store.resources[
+        "projects/dev-proj/locations/us/conversationProfiles/prof-en-1"][
+            "languageCode"] = "es-ES"
+    bundle2 = export_bundle(src, profiles=["prof-en-1"])
+    import_bundle(
+        bundle2,
+        dst,
+        mapping=mapping,
+        preserve_target_fields=["notificationConfig.topic"],
+    )
+    updated_prof = fake_store.resources[target_prof]
+    assert updated_prof["languageCode"] == "es-ES"
+    assert (updated_prof["notificationConfig"]["topic"] ==
+            "projects/prod-proj/topics/prod-custom-topic")

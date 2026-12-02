@@ -32,6 +32,7 @@ IMPORT_ORDER: tuple[ResourceType, ...] = (
 
 ID_PRESERVING_TYPES: frozenset[ResourceType] = frozenset({
     ResourceType.TOOL,
+    ResourceType.COMPANION_AGENT_WORKFLOW,
     ResourceType.GENERATOR,
     ResourceType.COMPANION_AGENT,
 })
@@ -148,6 +149,7 @@ class MigrationPlan:
     preserve_ids: bool
     actions: list[PlannedAction] = field(default_factory=list)
     warnings: list[BundleWarning] = field(default_factory=list)
+    fingerprint: str = ""
 
     def has_errors(self) -> bool:
         """Returns True if any preflight warning has severity 'error'."""

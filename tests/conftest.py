@@ -157,7 +157,8 @@ class FakeCloudStore:
             payload = copy.deepcopy(
                 body.get("companion_agent_workflow") or
                 body.get("companionAgentWorkflow") or body)
-            res_id = self._next_id("wf")
+            res_id = query.get("companionAgentWorkflowId",
+                               [self._next_id("wf")])[0]
         elif collection == "companionAgents":
             payload = copy.deepcopy(body)
             res_id = query.get("companionAgentId", [self._next_id("ca")])[0]
@@ -186,6 +187,7 @@ class FakeCloudStore:
     def _handle_ces(self, method: str, path: str, body: dict[str, Any],
                     url: str) -> _FakeHttpResponse:
         rel = path[len("/v1beta/"):]
+        parsed_query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
         if method == "GET" and rel.endswith("/apps"):
             prefix = f"{rel}/"
             matched = [
@@ -194,6 +196,33 @@ class FakeCloudStore:
                 if k.startswith(prefix) and "/" not in k[len(prefix):]
             ]
             return _FakeHttpResponse({"apps": matched})
+        if method == "GET" and (rel.endswith("/tools") or
+                                rel.endswith("/toolsets")):
+            col = "tools" if rel.endswith("/tools") else "toolsets"
+            prefix = f"{rel}/"
+            matched = [
+                copy.deepcopy(v)
+                for k, v in sorted(self.resources.items())
+                if k.startswith(prefix) and "/" not in k[len(prefix):]
+            ]
+            return _FakeHttpResponse({col: matched})
+        if method == "POST" and (rel.endswith("/tools") or
+                                 rel.endswith("/toolsets")):
+            is_tool = rel.endswith("/tools")
+            qkey = "toolId" if is_tool else "toolsetId"
+            item_id = parsed_query.get(
+                qkey,
+                [self._next_id("cestool" if is_tool else "cestoolset")])[0]
+            name = f"{rel}/{item_id}"
+            if name in self.resources:
+                raise self._http_error(409,
+                                       url,
+                                       f"Already exists: {name}",
+                                       status_str="ALREADY_EXISTS")
+            obj = copy.deepcopy(body)
+            obj["name"] = name
+            self.resources[name] = obj
+            return _FakeHttpResponse(copy.deepcopy(obj))
         if method == "POST" and rel.endswith(":exportApp"):
             app_name = rel[:-len(":exportApp")]
             content = self.ces_exports.get(app_name, "e30=")

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
+import json
 from typing import Any, Optional
 
 from agent_assist_migrator.client import ApiError, DialogflowRestClient
@@ -19,13 +21,18 @@ from agent_assist_migrator.models import (
     ResourceType,
 )
 from agent_assist_migrator.rewriter import (
+    apply_preserve_target_fields,
     canonicalize_for_diff,
+    clear_unresolved_references,
     detect_preflight_warnings,
+    detect_residual_references,
     diff_dicts,
     get_display_name,
     get_resource_id,
     get_resource_location,
+    resolve_non_colliding_id,
     rewrite_resource_payload,
+    sort_workflows_topologically,
     strip_unsupported_profile_features,
 )
 
@@ -175,21 +182,103 @@ class TargetInventory:
         return None
 
 
-def _bundle_items_for_type(bundle: ConfigBundle,
+def ordered_items_for_type(bundle: ConfigBundle,
                            resource_type: ResourceType) -> list[dict[str, Any]]:
-    """Returns the raw resource dicts from a bundle for ``resource_type``."""
+    """Returns bundle resources in deterministic dependency order."""
     mapping: dict[ResourceType, list[dict[str, Any]]] = {
         ResourceType.KNOWLEDGE_BASE: [
             e.knowledge_base for e in bundle.knowledge_bases
         ],
-        ResourceType.TOOL: bundle.tools,
-        ResourceType.CES_APP: bundle.ces_apps,
-        ResourceType.COMPANION_AGENT_WORKFLOW: bundle.workflows,
-        ResourceType.GENERATOR: bundle.generators,
-        ResourceType.COMPANION_AGENT: bundle.companion_agents,
-        ResourceType.CONVERSATION_PROFILE: bundle.profiles,
+        ResourceType.TOOL:
+            bundle.tools,
+        ResourceType.CES_APP:
+            bundle.ces_apps,
+        ResourceType.COMPANION_AGENT_WORKFLOW:
+            sort_workflows_topologically(bundle.workflows),
+        ResourceType.GENERATOR:
+            bundle.generators,
+        ResourceType.COMPANION_AGENT:
+            bundle.companion_agents,
+        ResourceType.CONVERSATION_PROFILE:
+            bundle.profiles,
     }
     return mapping[resource_type]
+
+
+def find_missing_ces_children(
+    source_app: dict[str, Any],
+    target_app_name: str,
+    target_client: DialogflowRestClient,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Finds CES tools/toolsets in ``source_app`` missing in target."""
+    src_tools = source_app.get("tools") or []
+    src_toolsets = source_app.get("toolsets") or []
+    if not src_tools and not src_toolsets:
+        return [], []
+
+    loc = get_resource_location(target_app_name) or target_client.location
+    ces_client = (target_client if loc == target_client.location else
+                  target_client.for_scope(target_client.project_id, loc))
+    try:
+        existing_tools = ces_client.list_ces_tools(target_app_name)
+    except ApiError:
+        existing_tools = []
+    try:
+        existing_toolsets = ces_client.list_ces_toolsets(target_app_name)
+    except ApiError:
+        existing_toolsets = []
+
+    existing_tool_ids = {
+        get_resource_id(t) for t in existing_tools if get_resource_id(t)
+    }
+    existing_tool_names = {(t.get("displayName") or "").strip()
+                           for t in existing_tools
+                           if (t.get("displayName") or "").strip()}
+    missing_tools = [
+        t for t in src_tools if get_resource_id(t) not in existing_tool_ids and
+        (t.get("displayName") or "").strip() not in existing_tool_names
+    ]
+
+    existing_ts_ids = {
+        get_resource_id(ts) for ts in existing_toolsets if get_resource_id(ts)
+    }
+    existing_ts_names = {(ts.get("displayName") or "").strip()
+                         for ts in existing_toolsets
+                         if (ts.get("displayName") or "").strip()}
+    missing_toolsets = [
+        ts for ts in src_toolsets
+        if get_resource_id(ts) not in existing_ts_ids and
+        (ts.get("displayName") or "").strip() not in existing_ts_names
+    ]
+    return missing_tools, missing_toolsets
+
+
+def compute_plan_fingerprint(plan: MigrationPlan) -> str:
+    """Computes a deterministic SHA-256 fingerprint for drift verification."""
+    canonical = {
+        "source_project":
+            plan.source_project,
+        "source_location":
+            plan.source_location,
+        "target_project":
+            plan.target_project,
+        "target_location":
+            plan.target_location,
+        "conflict_policy":
+            plan.conflict_policy.value,
+        "preserve_ids":
+            plan.preserve_ids,
+        "actions": [{
+            "resource_type": a.resource_type.value,
+            "operation": a.operation.value,
+            "source_name": a.source_name,
+            "target_name": a.target_name,
+            "changed_fields": a.changed_fields,
+            "extra": a.extra,
+        } for a in plan.actions],
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def build_migration_plan(
@@ -200,6 +289,10 @@ def build_migration_plan(
     strip_unsupported_features: bool = False,
     mapping: Optional[MappingConfig] = None,
     inventory: Optional[TargetInventory] = None,
+    strict_refs: bool = False,
+    allow_unresolved_refs: bool = False,
+    preserve_target_fields: Optional[list[str]] = None,
+    add_missing_tools: bool = False,
 ) -> MigrationPlan:
     """Computes a dry-run migration plan against a target project/location.
 
@@ -209,9 +302,18 @@ def build_migration_plan(
         conflict_policy: How to handle existing matching resources.
         preserve_ids: Whether to pass original IDs on creation for supported
             resource types.
+        strip_unsupported_features: Whether to strip non-portable profile
+            SuggestionFeature types.
         mapping: Optional environment mapping overrides.
         inventory: Optional pre-fetched ``TargetInventory`` (for testing or
             reusing an earlier snapshot).
+        strict_refs: Fail preflight on unmapped external/inline tool refs or
+            residual source-project references.
+        allow_unresolved_refs: Clear unresolved refs instead of failing.
+        preserve_target_fields: Field dot-paths preserved from existing target
+            resources on update.
+        add_missing_tools: If True, add missing tools/toolsets into existing
+            target CES apps.
 
     Returns:
         A ``MigrationPlan`` detailing every planned operation and warning.
@@ -224,7 +326,7 @@ def build_migration_plan(
 
     needed_types = {
         rtype for rtype in IMPORT_ORDER
-        if _bundle_items_for_type(bundle, rtype)
+        if ordered_items_for_type(bundle, rtype)
     }
     ces_locations = {
         get_resource_location(a.get("name", "")) or dst_location
@@ -241,6 +343,8 @@ def build_migration_plan(
         target_project=dst_project,
         target_location=dst_location,
         mapping=mapping,
+        strict_refs=strict_refs,
+        allow_unresolved_refs=allow_unresolved_refs,
     )
     if (ResourceType.COMPANION_AGENT_WORKFLOW in needed_types and
             not target_inv.workflows_available):
@@ -266,12 +370,23 @@ def build_migration_plan(
     )
 
     projected_id_map: dict[str, str] = {}
+    bundled_ces_apps = {
+        app.get("name", "") for app in bundle.ces_apps if app.get("name")
+    }
+    existing_ids_by_col: dict[str, set[str]] = {
+        _COLLECTION_NAMES[rt]: {
+            get_resource_id(c)
+            for c in target_inv.by_type.get(rt, [])
+            if get_resource_id(c)
+        } for rt in IMPORT_ORDER
+    }
 
     for rtype in IMPORT_ORDER:
-        items = _bundle_items_for_type(bundle, rtype)
+        items = ordered_items_for_type(bundle, rtype)
         if not items:
             continue
 
+        collection = _COLLECTION_NAMES[rtype]
         for item in items:
             src_name = item.get("name", "")
             display = get_display_name(item)
@@ -310,9 +425,36 @@ def build_migration_plan(
                 mapping=mapping,
                 strip_readonly=True,
             )
+            if allow_unresolved_refs:
+                clear_unresolved_references(
+                    desired_payload,
+                    src_project=src_project,
+                    dst_project=dst_project,
+                    mapping=mapping,
+                )
             if (strip_unsupported_features and
                     rtype == ResourceType.CONVERSATION_PROFILE):
                 strip_unsupported_profile_features(desired_payload)
+
+            if not allow_unresolved_refs:
+                for code, _, msg in detect_residual_references(
+                        desired_payload,
+                        src_project=src_project,
+                        dst_project=dst_project,
+                        bundled_ces_apps=bundled_ces_apps,
+                        mapping=mapping,
+                ):
+                    sev = "error" if strict_refs else "warning"
+                    if not any(w.resource_name ==
+                               (src_name or display) and w.code == code
+                               for w in plan.warnings):
+                        plan.warnings.append(
+                            BundleWarning(
+                                severity=sev,
+                                resource_name=src_name or display,
+                                code=code,
+                                message=msg,
+                            ))
 
             if existing is not None:
                 existing_name = existing.get("name", "")
@@ -332,6 +474,25 @@ def build_migration_plan(
                     continue
 
                 if rtype == ResourceType.CES_APP:
+                    if add_missing_tools:
+                        m_tools, m_toolsets = find_missing_ces_children(
+                            item, existing_name, target_client)
+                        if m_tools or m_toolsets:
+                            plan.actions.append(
+                                PlannedAction(
+                                    resource_type=rtype,
+                                    operation=ActionOp.UPDATE,
+                                    source_name=src_name,
+                                    target_name=existing_name,
+                                    display_name=display,
+                                    reason=(f"Add {len(m_tools)} CES tool(s), "
+                                            f"{len(m_toolsets)} toolset(s)"),
+                                    extra={
+                                        "missing_ces_tools": len(m_tools),
+                                        "missing_ces_toolsets": len(m_toolsets),
+                                    },
+                                ))
+                            continue
                     plan.actions.append(
                         PlannedAction(
                             resource_type=rtype,
@@ -348,6 +509,11 @@ def build_migration_plan(
                         existing_name and "steps" not in existing):
                     existing_for_diff = target_client.get_workflow(
                         existing_name)
+
+                if preserve_target_fields:
+                    apply_preserve_target_fields(desired_payload,
+                                                 existing_for_diff,
+                                                 preserve_target_fields)
 
                 desired_norm = canonicalize_for_diff(
                     desired_payload,
@@ -390,14 +556,22 @@ def build_migration_plan(
                         ))
             else:
                 src_id = get_resource_id(item)
-                collection = _COLLECTION_NAMES[rtype]
                 item_dst_loc = (get_resource_location(src_name) or dst_location
                                 if rtype == ResourceType.CES_APP else
                                 dst_location)
-                if preserve_ids and rtype in ID_PRESERVING_TYPES and src_id:
+                supports_custom_id = (preserve_ids and
+                                      (rtype in ID_PRESERVING_TYPES or
+                                       rtype == ResourceType.CES_APP) and
+                                      bool(src_id))
+                if supports_custom_id:
+                    chosen_id = (resolve_non_colliding_id(
+                        src_id, existing_ids_by_col[collection])
+                                 if conflict_policy == ConflictPolicy.CREATE_NEW
+                                 else src_id)
+                    existing_ids_by_col[collection].add(chosen_id)
                     predicted_target = (
                         f"projects/{dst_project}/locations/{item_dst_loc}/"
-                        f"{collection}/{src_id}")
+                        f"{collection}/{chosen_id}")
                 else:
                     predicted_target = (
                         f"projects/{dst_project}/locations/{item_dst_loc}/"
@@ -427,4 +601,5 @@ def build_migration_plan(
                         extra=extra,
                     ))
 
+    plan.fingerprint = compute_plan_fingerprint(plan)
     return plan

@@ -286,3 +286,49 @@ def test_canonicalize_for_diff_normalizes_project_number() -> None:
     assert "projectNumber" not in norm
     assert (norm["automatedAgentConfig"]["agent"] ==
             "projects/prod-proj/locations/us/apps/app-1")
+
+
+def test_strict_refs_and_allow_unresolved_refs() -> None:
+    from agent_assist_migrator.rewriter import clear_unresolved_references
+
+    bundle = ConfigBundle(
+        manifest=BundleManifest(source_project="dev-proj",
+                                source_location="global"),
+        workflows=[{
+            "name":
+                "projects/dev-proj/locations/global/companionAgentWorkflows/w1",
+            "displayName":
+                "Strict Check Flow",
+            "steps": [{
+                "id":
+                    "s1",
+                "actions": [{
+                    "actionDescription":
+                        "Call {@TOOL: projects/dev-proj/locations/us/apps/a1/tools/t1}"
+                }],
+            }],
+        }],
+    )
+    warnings = detect_preflight_warnings(
+        bundle,
+        target_project="prod-proj",
+        target_location="global",
+        strict_refs=True,
+    )
+    assert any(w.severity == "error" for w in warnings)
+
+    payload = {
+        "steps": [{
+            "actions": [{
+                "actionDescription":
+                    "Call {@TOOL: projects/dev-proj/locations/us/apps/a1/tools/t1}",
+                "tool":
+                    "projects/dev-proj/locations/us/apps/a1/tools/t1",
+            }]
+        }]
+    }
+    cleared = clear_unresolved_references(payload, "dev-proj", "prod-proj")
+    assert len(cleared) == 2
+    assert "{@TOOL:" not in payload["steps"][0]["actions"][0][
+        "actionDescription"]
+    assert "tool" not in payload["steps"][0]["actions"][0]

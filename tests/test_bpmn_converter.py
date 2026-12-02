@@ -1,0 +1,174 @@
+"""Unit tests for deterministic BPMN 2.0 XML to CA Workflow conversion."""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+
+from agent_assist_migrator.bpmn_converter import (
+    clean_html_text,
+    convert_bpmn_batch,
+    convert_bpmn_file,
+)
+from agent_assist_migrator.cli import main
+from agent_assist_migrator.workflow_validator import validate_workflow
+
+
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def test_clean_html_text_preserves_bullets_and_strips_tags() -> None:
+    html = ('<p><img src="https://example.invalid/icon.png">&nbsp;'
+            "<strong>Steps:</strong></p>"
+            "<ul><li>Check status</li><li>Confirm address</li></ul>")
+    cleaned = clean_html_text(html)
+    assert "Steps:" in cleaned
+    assert "- Check status" in cleaned
+    assert "- Confirm address" in cleaned
+    assert "<img" not in cleaned
+
+
+def test_convert_bpmn_file_collapses_gateways_breaks_cycles_and_prunes_orphans(
+    tmp_path: Path,) -> None:
+    sub_uuid = "1.aaaa0000-1111-2222-3333-444455556666"
+    sub_xml = tmp_path / f"{sub_uuid}.xml"
+    sub_xml.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_Sub" name="Sub Verification" processid="{sub_uuid}">
+    <bpmn:startEvent id="start_sub" />
+    <bpmn:task id="task_sub_info" name="Verify Customer" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Verify customer ID.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:endEvent id="end_sub" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start_sub" targetRef="task_sub_info" />
+    <bpmn:sequenceFlow id="f2" sourceRef="task_sub_info" targetRef="end_sub" />
+  </bpmn:process>
+</bpmn:definitions>
+""",
+        encoding="utf-8",
+    )
+
+    main_xml = tmp_path / "sample_flow.xml"
+    long_title = "Synthetic BPMN Workflow With A Name Longer Than Sixty Three Characters Here"
+    main_xml.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_Main" name="{long_title}" processid="1.main-uuid">
+    <bpmn:serachDescriptionEn><![CDATA[Handle generic order lookup and escalation.]]></bpmn:serachDescriptionEn>
+    <bpmn:startEvent id="StartEvent_1" />
+    <bpmn:task id="task_init" name="Initialize BO variables" type="function" />
+    <bpmn:task id="task_lookup" name="Order Lookup Service" taskid="t-lookup" type="function" toolkit="ORDERS" />
+    <bpmn:task id="task_reason" name="Ask/Reason" type="multi">
+      <bpmn:stepQuestionEn><![CDATA[<p>What is the customer requesting?</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepSignalsEn><![CDATA[<p id='refund/req'>1. Refund</p><p id='status'>2. Status</p>]]></bpmn:stepSignalsEn>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw_reason" />
+    <bpmn:task id="task_info" name="Explain Status" type="info">
+      <bpmn:stepBodyEn><![CDATA[<ul><li>Share current tracking number.</li></ul>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:task id="task_link" name="Run Verification" type="link" signalvalues="{_b64(sub_uuid)}" />
+    <bpmn:task id="task_orphan" name="Disconnected Exception" type="function" />
+    <bpmn:task id="task_logger" name="elEnd" type="endLogger" />
+    <bpmn:endEvent id="EndEvent_1" />
+
+    <bpmn:sequenceFlow id="sf1" sourceRef="StartEvent_1" targetRef="task_init" />
+    <bpmn:sequenceFlow id="sf2" sourceRef="task_init" targetRef="task_lookup" />
+    <bpmn:sequenceFlow id="sf3" sourceRef="task_lookup" targetRef="task_reason" />
+    <bpmn:sequenceFlow id="sf4" sourceRef="task_reason" targetRef="gw_reason" />
+    <bpmn:sequenceFlow id="sf5" sourceRef="gw_reason" targetRef="task_link" condition="tw.local.answer%3D%3D%22refund_req%22" />
+    <bpmn:sequenceFlow id="sf6" sourceRef="gw_reason" targetRef="task_info" condition="DEFAULT" />
+    <!-- Cycle back edge from task_info -> task_reason must be broken cleanly -->
+    <bpmn:sequenceFlow id="sf_cycle" sourceRef="task_info" targetRef="task_reason" name="retry" />
+    <bpmn:sequenceFlow id="sf7" sourceRef="task_info" targetRef="task_logger" />
+    <bpmn:sequenceFlow id="sf8" sourceRef="task_link" targetRef="task_logger" />
+    <bpmn:sequenceFlow id="sf9" sourceRef="task_logger" targetRef="EndEvent_1" />
+    <bpmn:sequenceFlow id="sf_orph" sourceRef="task_orphan" targetRef="EndEvent_1" />
+  </bpmn:process>
+</bpmn:definitions>
+""",
+        encoding="utf-8",
+    )
+
+    tool_map = tmp_path / "tool_map.json"
+    tool_map.write_text(
+        json.dumps({
+            "Order Lookup Service": {
+                "ces_tool":
+                    "projects/demo-proj/locations/us/apps/app1/tools/lookup_order",
+                "output_variables": [{
+                    "name": "order_state",
+                    "type": "stringType"
+                }],
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "converted"
+    assert (main([
+        "convert-bpmn",
+        str(tmp_path),
+        "--out",
+        str(out_dir),
+        "--project",
+        "demo-proj",
+        "--tool-map",
+        str(tool_map),
+    ]) == 0)
+
+    # Validate output directory directly (should ignore conversion_report.json)
+    assert main(["workflow", "validate", str(out_dir)]) == 0
+
+    main_files = [
+        p for p in out_dir.glob("*.json") if
+        p.name != "conversion_report.json" and "sub_verification" not in p.name
+    ]
+    assert len(main_files) == 1
+    wf = json.loads(main_files[0].read_text(encoding="utf-8"))
+    assert len(wf["displayName"]) <= 63
+    assert wf["rootStepId"] == "task_lookup"
+    by_id = {s["id"]: s for s in wf["steps"]}
+    assert "task_init" not in by_id
+    assert "task_orphan" not in by_id
+    assert "task_logger" not in by_id
+    assert by_id["task_lookup"]["type"] == "SYSTEM_ACTION"
+    assert by_id["task_link"]["type"] == "NESTED_WORKFLOW"
+    assert validate_workflow(wf).is_valid
+
+
+def test_convert_bpmn_gateway_directly_after_start(tmp_path: Path) -> None:
+    xml_file = tmp_path / "gw_start.xml"
+    xml_file.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_GW" name="Start Gateway Flow">
+    <bpmn:startEvent id="StartEvent_1" />
+    <bpmn:exclusiveGateway id="gw1" />
+    <bpmn:task id="t_a" name="Option A" type="info">
+      <bpmn:stepBodyEn><![CDATA[Follow path A.]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:task id="t_b" name="Option B" type="info">
+      <bpmn:stepBodyEn><![CDATA[Follow path B.]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:endEvent id="EndEvent_1" />
+    <bpmn:sequenceFlow id="s0" sourceRef="StartEvent_1" targetRef="gw1" />
+    <bpmn:sequenceFlow id="s1" sourceRef="gw1" targetRef="t_a" name="Has Plan A" condition="tw.local.plan.match(/PlanA/ig)" />
+    <bpmn:sequenceFlow id="s2" sourceRef="gw1" targetRef="t_b" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="s3" sourceRef="t_a" targetRef="EndEvent_1" />
+    <bpmn:sequenceFlow id="s4" sourceRef="t_b" targetRef="EndEvent_1" />
+  </bpmn:process>
+</bpmn:definitions>
+""",
+        encoding="utf-8",
+    )
+    wf, stats = convert_bpmn_file(xml_file, project_id="demo-proj")
+    assert wf["rootStepId"] == "start_router"
+    assert stats["validation_errors"] == 0
+    assert len(wf["steps"][0]["transitions"]) == 2
+
+    batch_summary = convert_bpmn_batch([xml_file], tmp_path / "out")
+    assert batch_summary["converted_count"] == 1
+    assert batch_summary["valid_count"] == 1

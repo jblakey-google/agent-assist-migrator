@@ -11,6 +11,7 @@ import tempfile
 from typing import Any, Callable, Optional
 
 from agent_assist_migrator.auth import AuthError
+from agent_assist_migrator.bpmn_converter import convert_bpmn_batch
 from agent_assist_migrator.bundle import (
     generate_mapping_template,
     load_bundle,
@@ -31,6 +32,10 @@ from agent_assist_migrator.models import (
 )
 from agent_assist_migrator.planner import build_migration_plan
 from agent_assist_migrator.rewriter import get_display_name
+from agent_assist_migrator.workflow_validator import (
+    validate_workflow_batch,
+    WorkflowValidationReport,
+)
 
 ClientBuilder = Callable[..., DialogflowRestClient]
 
@@ -50,41 +55,49 @@ def _default_client_builder(
     )
 
 
+def _plan_to_dict(plan: MigrationPlan) -> dict[str, Any]:
+    """Serializes a ``MigrationPlan`` to a JSON-compatible dict."""
+    return {
+        "plan_fingerprint":
+            plan.fingerprint,
+        "source_project":
+            plan.source_project,
+        "source_location":
+            plan.source_location,
+        "target_project":
+            plan.target_project,
+        "target_location":
+            plan.target_location,
+        "conflict_policy":
+            plan.conflict_policy.value,
+        "preserve_ids":
+            plan.preserve_ids,
+        "warnings": [asdict(w) for w in plan.warnings],
+        "actions": [{
+            "resource_type": a.resource_type.value,
+            "operation": a.operation.value,
+            "source_name": a.source_name,
+            "target_name": a.target_name,
+            "display_name": a.display_name,
+            "reason": a.reason,
+            "changed_fields": a.changed_fields,
+            "extra": a.extra,
+        } for a in plan.actions],
+    }
+
+
 def _print_plan(plan: MigrationPlan, as_json: bool = False) -> None:
     """Prints a ``MigrationPlan`` in human-readable or JSON format."""
     if as_json:
-        payload = {
-            "source_project":
-                plan.source_project,
-            "source_location":
-                plan.source_location,
-            "target_project":
-                plan.target_project,
-            "target_location":
-                plan.target_location,
-            "conflict_policy":
-                plan.conflict_policy.value,
-            "preserve_ids":
-                plan.preserve_ids,
-            "warnings": [asdict(w) for w in plan.warnings],
-            "actions": [{
-                "resource_type": a.resource_type.value,
-                "operation": a.operation.value,
-                "source_name": a.source_name,
-                "target_name": a.target_name,
-                "display_name": a.display_name,
-                "reason": a.reason,
-                "changed_fields": a.changed_fields,
-                "extra": a.extra,
-            } for a in plan.actions],
-        }
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(_plan_to_dict(plan), indent=2))
         return
 
     print(f"Migration Plan: {plan.source_project}/{plan.source_location} -> "
           f"{plan.target_project}/{plan.target_location}")
     print(f"Policy: on-conflict={plan.conflict_policy.value}, "
           f"preserve-ids={plan.preserve_ids}")
+    if plan.fingerprint:
+        print(f"Fingerprint: {plan.fingerprint[:16]}")
     print("")
     if not plan.actions:
         print("No resources in bundle.")
@@ -182,6 +195,11 @@ def _cmd_export(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         include_workflows=args.include_workflows,
         include_ces_apps=args.include_ces_apps,
         only_types=only_types,
+        workflows=args.workflow,
+        companion_agents=args.companion_agent,
+        generators=args.generator,
+        tools=args.tool,
+        workflow_version=args.workflow_version,
     )
     dest = save_bundle(bundle, Path(args.out))
     print(f"Exported bundle to {dest}")
@@ -221,7 +239,16 @@ def _cmd_plan(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         preserve_ids=not args.no_preserve_ids,
         strip_unsupported_features=args.strip_unsupported_features,
         mapping=mapping,
+        strict_refs=args.strict_refs,
+        allow_unresolved_refs=args.allow_unresolved_refs,
+        preserve_target_fields=args.preserve_target_fields,
+        add_missing_tools=args.add_missing_tools,
     )
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(_plan_to_dict(plan), indent=2) + "\n",
+                            encoding="utf-8")
     _print_plan(plan, as_json=args.json)
     return 1 if plan.has_errors() else 0
 
@@ -238,6 +265,11 @@ def _execute_plan_and_import(
     assume_yes: bool,
     state_out: Optional[str],
     as_json: bool,
+    strict_refs: bool = False,
+    allow_unresolved_refs: bool = False,
+    preserve_target_fields: Optional[list[str]] = None,
+    add_missing_tools: bool = False,
+    plan_file: Optional[str] = None,
 ) -> int:
     """Shared execution path for ``import`` and ``migrate``."""
     plan = build_migration_plan(
@@ -247,9 +279,23 @@ def _execute_plan_and_import(
         preserve_ids=preserve_ids,
         strip_unsupported_features=strip_unsupported_features,
         mapping=mapping,
+        strict_refs=strict_refs,
+        allow_unresolved_refs=allow_unresolved_refs,
+        preserve_target_fields=preserve_target_fields,
+        add_missing_tools=add_missing_tools,
     )
 
-    if dry_run:
+    if plan_file:
+        saved = json.loads(Path(plan_file).read_text(encoding="utf-8"))
+        expected_fp = saved.get("plan_fingerprint", "")
+        if not expected_fp or expected_fp != plan.fingerprint:
+            raise ValueError(
+                "Target drift detected: current plan fingerprint "
+                f"{plan.fingerprint!r} does not match saved plan "
+                f"{expected_fp!r} from '{plan_file}'. Re-run 'aa-migrate plan'."
+            )
+
+    if dry_run or plan.has_errors():
         _print_plan(plan, as_json=as_json)
         return 1 if plan.has_errors() else 0
 
@@ -268,6 +314,9 @@ def _execute_plan_and_import(
         publish_workflows=publish_workflows,
         strip_unsupported_features=strip_unsupported_features,
         mapping=mapping,
+        allow_unresolved_refs=allow_unresolved_refs,
+        preserve_target_fields=preserve_target_fields,
+        add_missing_tools=add_missing_tools,
     )
     if state_out:
         save_id_map(id_map, Path(state_out))
@@ -310,6 +359,11 @@ def _cmd_import(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         assume_yes=args.yes,
         state_out=args.state_out,
         as_json=args.json,
+        strict_refs=args.strict_refs,
+        allow_unresolved_refs=args.allow_unresolved_refs,
+        preserve_target_fields=args.preserve_target_fields,
+        add_missing_tools=args.add_missing_tools,
+        plan_file=args.plan_file,
     )
 
 
@@ -327,11 +381,15 @@ def _cmd_migrate(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         export_all=args.all,
         include_workflows=args.include_workflows,
         include_ces_apps=args.include_ces_apps,
+        workflows=args.workflow,
+        companion_agents=args.companion_agent,
+        generators=args.generator,
+        tools=args.tool,
+        workflow_version=args.workflow_version,
     )
     if args.save_bundle:
         save_bundle(bundle, Path(args.save_bundle))
     else:
-        # Touch a temp dir only if needed? Not needed, bundle stays in memory.
         _ = tempfile.gettempdir()
 
     target_location = args.target_location or args.source_location
@@ -350,6 +408,10 @@ def _cmd_migrate(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         assume_yes=args.yes,
         state_out=args.state_out,
         as_json=args.json,
+        strict_refs=args.strict_refs,
+        allow_unresolved_refs=args.allow_unresolved_refs,
+        preserve_target_fields=args.preserve_target_fields,
+        add_missing_tools=args.add_missing_tools,
     )
 
 
@@ -370,6 +432,7 @@ def _cmd_diff(args: argparse.Namespace, build_client: ClientBuilder) -> int:
             src_client,
             profiles=args.profile,
             export_all=not bool(args.profile),
+            workflow_version=args.workflow_version,
         )
 
     target_location = args.target_location or bundle.manifest.source_location
@@ -382,11 +445,221 @@ def _cmd_diff(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         conflict_policy=ConflictPolicy.UPDATE,
         preserve_ids=True,
         mapping=mapping,
+        preserve_target_fields=args.preserve_target_fields,
     )
     _print_plan(plan, as_json=args.json)
     has_drift = any(
         a.operation in (ActionOp.CREATE, ActionOp.UPDATE) for a in plan.actions)
     return 2 if has_drift else 0
+
+
+def _load_workflow_files(
+    raw_paths: list[str],) -> tuple[list[dict[str, Any]], list[str]]:
+    """Loads CompanionAgentWorkflow JSON dicts from file/directory paths."""
+    workflows: list[dict[str, Any]] = []
+    labels: list[str] = []
+    ignored_names = {
+        "manifest.json",
+        "mapping.json",
+        "id_map.json",
+        "conversion_report.json",
+    }
+
+    def _consume_file(path: Path) -> None:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            for idx, item in enumerate(data):
+                if isinstance(item, dict):
+                    workflows.append(item)
+                    labels.append(f"{path}[{idx}]")
+        elif isinstance(data, dict):
+            if "workflows" in data and isinstance(data["workflows"], list):
+                for idx, item in enumerate(data["workflows"]):
+                    if isinstance(item, dict):
+                        workflows.append(item)
+                        labels.append(f"{path}#workflows[{idx}]")
+            else:
+                workflows.append(data)
+                labels.append(str(path))
+        else:
+            raise ValueError(f"Workflow file {path} does not contain a JSON "
+                             "object or list.")
+
+    for raw in raw_paths:
+        p = Path(raw)
+        if not p.exists():
+            raise FileNotFoundError(f"Workflow path not found: {raw}")
+        if p.is_dir():
+            files = sorted(
+                f for f in p.glob("*.json") if f.name not in ignored_names)
+            for f in files:
+                _consume_file(f)
+        else:
+            _consume_file(p)
+    return workflows, labels
+
+
+def _print_validation_report(
+    report: WorkflowValidationReport,
+    workflow_count: int,
+    as_json: bool = False,
+) -> None:
+    """Prints workflow validation issues in text or JSON format."""
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "workflow_count": workflow_count,
+                    "valid": report.is_valid,
+                    "error_count": len(report.errors),
+                    "warning_count": len(report.warnings),
+                    "issues": [asdict(i) for i in report.issues],
+                },
+                indent=2,
+            ))
+        return
+
+    print(f"Validated {workflow_count} workflow(s): "
+          f"{len(report.errors)} error(s), {len(report.warnings)} warning(s)")
+    for issue in report.issues:
+        step_part = f" step={issue.step_id}" if issue.step_id else ""
+        print(f"  [{issue.severity.upper():<7}] {issue.code} "
+              f"({issue.workflow_name}{step_part}): {issue.message}")
+
+
+def _cmd_workflow_validate(args: argparse.Namespace) -> int:
+    """Handles ``aa-migrate workflow validate``."""
+    workflows, labels = _load_workflow_files(args.paths)
+    if not workflows:
+        raise ValueError("No workflow JSON files found in given path(s).")
+    report = validate_workflow_batch(workflows, labels=labels)
+    _print_validation_report(report, len(workflows), as_json=args.json)
+    if report.errors or (args.strict and report.warnings):
+        return 1
+    return 0
+
+
+def _cmd_workflow_import_batch(
+    args: argparse.Namespace,
+    build_client: ClientBuilder,
+) -> int:
+    """Handles ``aa-migrate workflow import-batch``."""
+    workflows, labels = _load_workflow_files(args.paths)
+    if not workflows:
+        raise ValueError("No workflow JSON files found in given path(s).")
+    report = validate_workflow_batch(workflows, labels=labels)
+    if not report.is_valid:
+        _print_validation_report(report, len(workflows), as_json=args.json)
+        return 1
+
+    src_project = args.source_project or ""
+    src_location = args.location
+    if not src_project:
+        for wf in workflows:
+            name = wf.get("name", "")
+            parts = name.split("/") if isinstance(name, str) else []
+            if len(parts
+                  ) >= 4 and parts[0] == "projects" and parts[2] == "locations":
+                src_project = parts[1]
+                src_location = parts[3]
+                break
+    src_project = src_project or args.project
+
+    bundle = ConfigBundle(workflows=workflows)
+    bundle.manifest.source_project = src_project
+    bundle.manifest.source_location = src_location
+
+    target_client = build_client(args.project, args.location, args.auth_mode,
+                                 args.quota_project)
+    mapping = _load_optional_mapping(args.map_file)
+    plan = build_migration_plan(
+        bundle,
+        target_client,
+        conflict_policy=ConflictPolicy(args.on_conflict),
+        preserve_ids=not args.no_preserve_ids,
+        mapping=mapping,
+        strict_refs=args.strict_refs,
+        allow_unresolved_refs=args.allow_unresolved_refs,
+    )
+    if args.dry_run or plan.has_errors():
+        _print_plan(plan, as_json=args.json)
+        return 1 if plan.has_errors() else 0
+
+    if not args.json:
+        _print_plan(plan, as_json=False)
+    if not args.yes and not _confirm_apply(plan):
+        print("Aborted.", file=sys.stderr)
+        return 1
+
+    id_map = import_bundle(
+        bundle,
+        target_client,
+        conflict_policy=ConflictPolicy(args.on_conflict),
+        preserve_ids=not args.no_preserve_ids,
+        publish_workflows=args.publish,
+        mapping=mapping,
+        allow_unresolved_refs=args.allow_unresolved_refs,
+    )
+
+    if args.companion_agent:
+        ca = target_client.get_companion_agent(args.companion_agent)
+        specs = list(ca.get("companionAgentWorkflowSpecs") or [])
+        existing_refs = {
+            s.get("workflow")
+            for s in specs
+            if isinstance(s, dict) and s.get("workflow")
+        }
+        for entry in id_map.applied:
+            tgt = entry.get("target", "")
+            if (entry.get("type") == ResourceType.COMPANION_AGENT_WORKFLOW.value
+                    and tgt and tgt not in existing_refs):
+                specs.append({"workflow": tgt})
+                existing_refs.add(tgt)
+        target_client.patch_companion_agent(
+            ca.get("name", args.companion_agent),
+            {"companionAgentWorkflowSpecs": specs},
+            update_mask=["companionAgentWorkflowSpecs"],
+        )
+
+    if args.json:
+        print(json.dumps(asdict(id_map), indent=2))
+    else:
+        print("\nWorkflow batch import complete:")
+        for entry in id_map.applied:
+            op = entry["operation"]
+            dname = entry["display_name"]
+            tgt = entry["target"]
+            print(f"  [{op:<6}] {dname!r} -> {tgt}")
+    return 0
+
+
+def _cmd_convert_bpmn(args: argparse.Namespace) -> int:
+    """Handles ``aa-migrate convert-bpmn``."""
+    summary = convert_bpmn_batch(
+        input_paths=[Path(p) for p in args.inputs],
+        output_dir=Path(args.out),
+        project_id=args.project,
+        location=args.location,
+        lang=args.lang,
+        tool_map_path=Path(args.tool_map) if args.tool_map else None,
+    )
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        n_conv = summary["converted_count"]
+        n_valid = summary["valid_count"]
+        n_steps = summary["total_steps"]
+        n_orphans = summary["total_orphans_pruned"]
+        n_cycles = summary["total_cycles_broken"]
+        n_err = len(summary["batch_errors"])
+        n_warn = len(summary["batch_warnings"])
+        print(
+            f"Converted {n_conv} BPMN file(s) ({n_valid} valid) -> {args.out}")
+        print(f"  steps={n_steps}, orphans_pruned={n_orphans}, "
+              f"cycles_broken={n_cycles}")
+        if n_err or n_warn:
+            print(f"  batch errors={n_err}, warnings={n_warn}")
+    return 1 if summary["valid_count"] < summary["converted_count"] else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -433,47 +706,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--json", action="store_true")
     _add_auth_args(p_list)
 
+    def _add_source_filter_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--profile",
+            action="append",
+            help=("ConversationProfile ID, resource name, or displayName "
+                  "(repeatable)"),
+        )
+        p.add_argument("--workflow",
+                       action="append",
+                       help="Standalone Workflow ID/name/displayName")
+        p.add_argument("--companion-agent",
+                       action="append",
+                       help="Standalone CompanionAgent ID/name/displayName")
+        p.add_argument("--generator",
+                       action="append",
+                       help="Standalone Generator ID/name/description")
+        p.add_argument("--tool",
+                       action="append",
+                       help="Standalone Tool ID/name/displayName")
+        p.add_argument(
+            "--all",
+            action="store_true",
+            help="Export all supported resources in project/location",
+        )
+        wf_group = p.add_mutually_exclusive_group()
+        wf_group.add_argument(
+            "--include-workflows",
+            dest="include_workflows",
+            action="store_const",
+            const=True,
+            default=None,
+            help="Require companionAgentWorkflows export",
+        )
+        wf_group.add_argument(
+            "--no-workflows",
+            dest="include_workflows",
+            action="store_const",
+            const=False,
+            help="Skip companionAgentWorkflows export",
+        )
+        p.add_argument(
+            "--workflow-version",
+            choices=["DRAFT", "LIVE", "draft", "live"],
+            default=None,
+            help="Workflow version view to read (DRAFT or LIVE)",
+        )
+        p.add_argument(
+            "--include-ces-apps",
+            action="store_true",
+            help="Also export referenced CES apps via ces.googleapis.com",
+        )
+
     # export
     p_exp = sub.add_parser(
         "export", help="Export profiles and dependencies to a portable bundle")
     p_exp.add_argument("--project", required=True)
     p_exp.add_argument("--location", default="global")
-    p_exp.add_argument(
-        "--profile",
-        action="append",
-        help=
-        "ConversationProfile ID, resource name, or displayName (repeatable)",
-    )
-    p_exp.add_argument(
-        "--all",
-        action="store_true",
-        help="Export all supported resources in project/location",
-    )
+    _add_source_filter_args(p_exp)
     p_exp.add_argument(
         "--out",
         default="./aa-bundle",
         help="Output bundle directory or .json file (default: ./aa-bundle)",
-    )
-    wf_group = p_exp.add_mutually_exclusive_group()
-    wf_group.add_argument(
-        "--include-workflows",
-        dest="include_workflows",
-        action="store_const",
-        const=True,
-        default=None,
-        help="Require companionAgentWorkflows export",
-    )
-    wf_group.add_argument(
-        "--no-workflows",
-        dest="include_workflows",
-        action="store_const",
-        const=False,
-        help="Skip companionAgentWorkflows export",
-    )
-    p_exp.add_argument(
-        "--include-ces-apps",
-        action="store_true",
-        help="Also export referenced CES apps via ces.googleapis.com",
     )
     p_exp.add_argument(
         "--only",
@@ -506,13 +800,38 @@ def build_parser() -> argparse.ArgumentParser:
             "--no-preserve-ids",
             action="store_true",
             help=("Let target project assign fresh IDs for "
-                  "Tools/Generators/CompanionAgents"),
+                  "Tools/Workflows/Generators/CompanionAgents"),
         )
         p.add_argument(
             "--strip-unsupported-features",
             action="store_true",
             help=("Omit non-portable SuggestionFeature types (such as "
                   "SPELL_GRAMMAR_CORRECTION) rejected by v2beta1 create/patch"),
+        )
+        p.add_argument(
+            "--strict-refs",
+            action="store_true",
+            help=("Fail preflight if unmapped external refs, unresolved "
+                  "{@TOOL: ...} tags, or source-project refs remain"),
+        )
+        p.add_argument(
+            "--allow-unresolved-refs",
+            action="store_true",
+            help=("Strip unresolved {@TOOL: ...} tags and unmapped source "
+                  "refs instead of failing"),
+        )
+        p.add_argument(
+            "--preserve-target-fields",
+            action="append",
+            default=[],
+            help=("Field dot-path preserved from existing target resources on "
+                  "update (repeatable)"),
+        )
+        p.add_argument(
+            "--add-missing-tools",
+            action="store_true",
+            help=("Add missing CES tools/toolsets into existing target CES "
+                  "apps during import"),
         )
         p.add_argument("--json", action="store_true")
         _add_auth_args(p)
@@ -521,6 +840,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan = sub.add_parser(
         "plan", help="Dry-run migration plan against a target project")
     p_plan.add_argument("--bundle", required=True)
+    p_plan.add_argument("--out",
+                        default=None,
+                        help="Optional path to save plan JSON + fingerprint")
     _add_target_apply_args(p_plan)
 
     # import
@@ -528,6 +850,9 @@ def build_parser() -> argparse.ArgumentParser:
         "import", help="Import an exported bundle into a target project")
     p_imp.add_argument("--bundle", required=True)
     _add_target_apply_args(p_imp)
+    p_imp.add_argument("--plan-file",
+                       default=None,
+                       help="Saved plan JSON whose fingerprint must match")
     p_imp.add_argument("--publish-workflows", action="store_true")
     p_imp.add_argument("--dry-run", action="store_true")
     p_imp.add_argument("--yes", "-y", action="store_true")
@@ -540,23 +865,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mig.add_argument("--source-project", required=True)
     p_mig.add_argument("--source-location", default="global")
-    p_mig.add_argument("--profile", action="append")
-    p_mig.add_argument("--all", action="store_true")
-    mig_wf = p_mig.add_mutually_exclusive_group()
-    mig_wf.add_argument(
-        "--include-workflows",
-        dest="include_workflows",
-        action="store_const",
-        const=True,
-        default=None,
-    )
-    mig_wf.add_argument(
-        "--no-workflows",
-        dest="include_workflows",
-        action="store_const",
-        const=False,
-    )
-    p_mig.add_argument("--include-ces-apps", action="store_true")
+    _add_source_filter_args(p_mig)
     p_mig.add_argument("--save-bundle", default=None)
     _add_target_apply_args(p_mig)
     p_mig.add_argument("--publish-workflows", action="store_true")
@@ -573,11 +882,73 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--source-project", default=None)
     p_diff.add_argument("--source-location", default="global")
     p_diff.add_argument("--profile", action="append")
+    p_diff.add_argument("--workflow-version",
+                        choices=["DRAFT", "LIVE", "draft", "live"],
+                        default=None)
     p_diff.add_argument("--target-project", required=True)
     p_diff.add_argument("--target-location", default=None)
     p_diff.add_argument("--map-file", default=None)
+    p_diff.add_argument("--preserve-target-fields", action="append", default=[])
     p_diff.add_argument("--json", action="store_true")
     _add_auth_args(p_diff)
+
+    # workflow (validate / import-batch)
+    p_wf = sub.add_parser(
+        "workflow",
+        help="Validate and batch-import CompanionAgentWorkflow JSON files",
+    )
+    wf_sub = p_wf.add_subparsers(dest="workflow_command", required=True)
+
+    p_wf_val = wf_sub.add_parser(
+        "validate",
+        help="Validate workflow JSON file(s) against schema & DAG rules",
+    )
+    p_wf_val.add_argument("paths", nargs="+", help="JSON files or directories")
+    p_wf_val.add_argument("--strict",
+                          action="store_true",
+                          help="Treat warnings as failures")
+    p_wf_val.add_argument("--json", action="store_true")
+
+    p_wf_imp = wf_sub.add_parser(
+        "import-batch",
+        help="Validate and import workflow JSON file(s) into a project",
+    )
+    p_wf_imp.add_argument("paths", nargs="+", help="JSON files or directories")
+    p_wf_imp.add_argument("--project", required=True, help="Target GCP project")
+    p_wf_imp.add_argument("--location", default="global")
+    p_wf_imp.add_argument("--source-project", default=None)
+    p_wf_imp.add_argument("--map-file", default=None)
+    p_wf_imp.add_argument(
+        "--on-conflict",
+        choices=[c.value for c in ConflictPolicy],
+        default=ConflictPolicy.UPDATE.value,
+    )
+    p_wf_imp.add_argument("--no-preserve-ids", action="store_true")
+    p_wf_imp.add_argument("--publish", action="store_true")
+    p_wf_imp.add_argument(
+        "--companion-agent",
+        default=None,
+        help="Optional target CompanionAgent ID/name to attach workflows to",
+    )
+    p_wf_imp.add_argument("--strict-refs", action="store_true")
+    p_wf_imp.add_argument("--allow-unresolved-refs", action="store_true")
+    p_wf_imp.add_argument("--dry-run", action="store_true")
+    p_wf_imp.add_argument("--yes", "-y", action="store_true")
+    p_wf_imp.add_argument("--json", action="store_true")
+    _add_auth_args(p_wf_imp)
+
+    # convert-bpmn
+    p_bpmn = sub.add_parser(
+        "convert-bpmn",
+        help="Convert BPMN 2.0 XML workflow(s) to validated CA Workflow JSON",
+    )
+    p_bpmn.add_argument("inputs", nargs="+", help="XML file(s) or directories")
+    p_bpmn.add_argument("--out", required=True, help="Output directory")
+    p_bpmn.add_argument("--project", default="PROJECT_ID")
+    p_bpmn.add_argument("--location", default="global")
+    p_bpmn.add_argument("--lang", choices=["en", "fr"], default="en")
+    p_bpmn.add_argument("--tool-map", default=None)
+    p_bpmn.add_argument("--json", action="store_true")
 
     return parser
 
@@ -604,6 +975,13 @@ def main(
             return _cmd_migrate(args, client_builder)
         if args.command == "diff":
             return _cmd_diff(args, client_builder)
+        if args.command == "workflow":
+            if args.workflow_command == "validate":
+                return _cmd_workflow_validate(args)
+            if args.workflow_command == "import-batch":
+                return _cmd_workflow_import_batch(args, client_builder)
+        if args.command == "convert-bpmn":
+            return _cmd_convert_bpmn(args)
         parser.error(f"Unknown command: {args.command}")
         return 2
     except (AuthError, ApiError, FileNotFoundError, ValueError) as err:
