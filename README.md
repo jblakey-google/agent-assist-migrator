@@ -202,3 +202,11 @@ make test-live
 ```
 
 Optionally pass `AA_MIGRATE_EXISTING_PROFILE=<profile-id>` (and `AA_MIGRATE_MAP_FILE=./mapping.json`) to also test cloning an existing profile into the target project and tearing down the cloned resources afterward. Set `AA_MIGRATE_SKIP_TEARDOWN=1` to keep created resources in GCP for manual Console inspection instead of deleting them.
+
+To run live integration tests in GitHub Actions (via [.github/workflows/integration.yml](.github/workflows/integration.yml)), bootstrap Workload Identity Federation and repository secrets/variables with [scripts/setup-github-wif.sh](scripts/setup-github-wif.sh):
+
+```bash
+./scripts/setup-github-wif.sh \
+  --src-project my-dev-project \
+  --dst-project my-staging-project
+```

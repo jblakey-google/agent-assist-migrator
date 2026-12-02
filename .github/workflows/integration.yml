@@ -1,0 +1,53 @@
+name: Live GCP Integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      location:
+        description: "Dialogflow location override (defaults to AA_MIGRATE_LOCATION or global)"
+        required: false
+        default: ""
+      ces_location:
+        description: "CES location override (defaults to AA_MIGRATE_CES_LOCATION or us)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  integration:
+    name: Live GCP Integration Tests
+    if: ${{ vars.AA_MIGRATE_DST_PROJECT != '' && vars.AA_MIGRATE_SRC_PROJECT != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Authenticate to Google Cloud via WIF
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Set up uv & Python
+        uses: astral-sh/setup-uv@v10.4.1
+        with:
+          python-version: "3.12"
+
+      - name: Install dev dependencies & run live tests
+        env:
+          AA_MIGRATE_SRC_PROJECT: ${{ vars.AA_MIGRATE_SRC_PROJECT }}
+          AA_MIGRATE_DST_PROJECT: ${{ vars.AA_MIGRATE_DST_PROJECT }}
+          AA_MIGRATE_LOCATION: ${{ inputs.location || vars.AA_MIGRATE_LOCATION || 'global' }}
+          AA_MIGRATE_CES_LOCATION: ${{ inputs.ces_location || vars.AA_MIGRATE_CES_LOCATION || 'us' }}
+          AA_MIGRATE_AUTH_MODE: env
+          GOOGLE_OAUTH_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          uv sync --dev
+          make test-live
