@@ -1119,6 +1119,28 @@ def diff_dicts(
     return changed
 
 
+_DEFAULT_SHARED_SILENT_THINKING_PREFIX = "For instruction {{instruction_id}}"
+
+
+def diff_canonical_resources(
+    desired: dict[str, Any],
+    existing: dict[str, Any],
+) -> list[str]:
+    """Diffs canonicalized payloads while ignoring server-injected defaults."""
+    d_ctx = desired.get("agentCoachingContext")
+    e_ctx = existing.get("agentCoachingContext")
+    if (isinstance(d_ctx, dict) and isinstance(e_ctx, dict) and
+            "sharedSilentThinking" not in d_ctx and
+            str(e_ctx.get(
+                "sharedSilentThinking",
+                "")).startswith(_DEFAULT_SHARED_SILENT_THINKING_PREFIX)):
+        existing = dict(existing)
+        trimmed_ctx = dict(e_ctx)
+        trimmed_ctx.pop("sharedSilentThinking", None)
+        existing["agentCoachingContext"] = trimmed_ctx
+    return diff_dicts(desired, existing)
+
+
 def format_resource_slug(resource: dict[str, Any]) -> str:
     """Creates a filesystem-safe filename slug for a resource."""
     res_id = get_resource_id(resource) or "item"

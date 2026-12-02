@@ -11,6 +11,7 @@ from agent_assist_migrator.models import (
 from agent_assist_migrator.rewriter import (
     canonicalize_for_diff,
     detect_preflight_warnings,
+    diff_canonical_resources,
     diff_dicts,
     extract_ces_app_names,
     extract_external_references,
@@ -408,3 +409,34 @@ def test_ces_nested_agent_tool_and_legacy_tool_warnings() -> None:
     codes = {w.code for w in warnings}
     assert "CES_NESTED_AGENT_TOOL" in codes
     assert "CES_LEGACY_TOOL_TYPE" in codes
+
+
+def test_diff_canonical_resources_ignores_default_shared_silent_thinking(
+) -> None:
+    desired = {
+        "agentCoachingContext": {
+            "version": "2.5",
+            "overarchingGuidance": "Assist concisely.",
+        }
+    }
+    server_default = {
+        "agentCoachingContext": {
+            "version":
+                "2.5",
+            "overarchingGuidance":
+                "Assist concisely.",
+            "sharedSilentThinking":
+                "For instruction {{instruction_id}}, think carefully.",
+        }
+    }
+    custom_target = {
+        "agentCoachingContext": {
+            "version": "2.5",
+            "overarchingGuidance": "Assist concisely.",
+            "sharedSilentThinking": "Custom thinking prompt.",
+        }
+    }
+    assert diff_canonical_resources(desired, server_default) == []
+    assert diff_canonical_resources(desired, custom_target) == [
+        "agentCoachingContext.sharedSilentThinking"
+    ]

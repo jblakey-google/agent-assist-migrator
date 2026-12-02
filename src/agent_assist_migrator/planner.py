@@ -27,6 +27,7 @@ from agent_assist_migrator.rewriter import (
     clear_unresolved_references,
     detect_preflight_warnings,
     detect_residual_references,
+    diff_canonical_resources,
     diff_dicts,
     get_display_name,
     get_resource_id,
@@ -740,7 +741,7 @@ def build_migration_plan(
                     dst_location=dst_location,
                     project_number=target_inv.project_number,
                 )
-                changed = diff_dicts(desired_norm, existing_norm)
+                changed = diff_canonical_resources(desired_norm, existing_norm)
                 if not changed:
                     plan.actions.append(
                         PlannedAction(

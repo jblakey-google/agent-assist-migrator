@@ -28,6 +28,7 @@ from agent_assist_migrator.rewriter import (
     canonicalize_for_diff,
     clear_unresolved_references,
     compute_update_mask,
+    diff_canonical_resources,
     diff_dicts,
     get_display_name,
     get_resource_id,
@@ -553,7 +554,7 @@ def import_bundle(
                     dst_location=dst_location,
                     project_number=target_inv.project_number,
                 )
-                if not diff_dicts(desired_norm, existing_norm):
+                if not diff_canonical_resources(desired_norm, existing_norm):
                     id_map.applied.append({
                         "type": rtype.value,
                         "operation": "SKIP",

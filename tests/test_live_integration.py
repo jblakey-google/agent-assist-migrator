@@ -184,8 +184,6 @@ def test_live_synthetic_roundtrip_and_teardown(tmp_path: Path) -> None:
                 "triggerEvent": "END_OF_UTTERANCE",
                 "tools": [src_tool],
                 "agentCoachingContext": {
-                    "version":
-                        "1.2",
                     "overarchingGuidance":
                         ("Provide concise synthetic coaching for validation."),
                 },
