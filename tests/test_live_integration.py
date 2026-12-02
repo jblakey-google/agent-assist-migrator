@@ -667,17 +667,14 @@ def test_live_bpmn_convert_validate_and_batch_import(tmp_path: Path) -> None:
             "--auth-mode",
             AUTH_MODE,
         ])
-        if rc == 0:
-            wf_id = f"{run_id}_flow".replace("-", "_")
-            # Fetch exact created resource name from target list
-            for wf in dst_client.list_workflows():
-                if wf.get("displayName") == f"{run_id}-flow":
-                    created.append(("workflow", wf["name"]))
-                    fetched = dst_client.get_workflow(wf["name"])
-                    assert fetched.get("steps")
-            if not created:
-                # Try explicit expected ID fallback if list delayed
-                _ = wf_id
+        assert rc == 0
+        # Fetch exact created resource name from target list
+        for wf in dst_client.list_workflows():
+            if wf.get("displayName") == f"{run_id}-flow":
+                created.append(("workflow", wf["name"]))
+                fetched = dst_client.get_workflow(wf["name"])
+                assert fetched.get("steps")
+        assert len(created) == 1
     finally:
         errs = _teardown_resources(dst_client, created)
         if errs:

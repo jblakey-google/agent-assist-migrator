@@ -198,6 +198,20 @@ def _validate_condition(
             )
         return
 
+    # Plain natural-language condition without comparison operators
+    if not any(ch in expr for ch in ("=", "<", ">", "!")):
+        if _FORBIDDEN_WORD_OP_RE.search(expr):
+            _add(
+                issues,
+                "error",
+                "FORBIDDEN_CONDITION_OPERATOR",
+                f"Condition {expr!r} uses a word operator "
+                "(contains/startswith/endswith/in/like/matches/is).",
+                wf_label,
+                step_id,
+            )
+        return
+
     if "(" in expr or ")" in expr:
         _add(
             issues,
@@ -318,21 +332,34 @@ def _validate_step_action(
         ha = _pick(action, "humanAgentAction", "human_agent_action") or {}
         sa = _pick(action, "systemAction", "system_action")
         if step_type == "INFORMATIONAL_MESSAGE":
-            ima = (_pick(ha, "informationalMessageAction",
+            ira = (_pick(ha, "informationalResponseAction",
+                         "informational_response_action",
+                         "informationalMessageAction",
                          "informational_message_action") if isinstance(
                              ha, dict) else None)
-            msc = (_pick(ima, "messageSuggestionConfig",
+            if isinstance(ha, dict) and ("informationalMessageAction" in ha or
+                                         "informational_message_action" in ha):
+                _add(
+                    issues,
+                    "warning",
+                    "DEPRECATED_ACTION_KEY",
+                    "Use 'informationalResponseAction' instead of "
+                    "'informationalMessageAction' for v2beta1 parity.",
+                    wf_label,
+                    step_id,
+                )
+            msc = (_pick(ira, "messageSuggestionConfig",
                          "message_suggestion_config")
-                   if isinstance(ima, dict) else None)
+                   if isinstance(ira, dict) else None)
             content = (_pick(msc, "content") if isinstance(msc, dict) else None)
             if not content:
                 _add(
                     issues,
                     "warning",
                     "MISSING_MESSAGE_CONTENT",
-                    "INFORMATIONAL_MESSAGE step should populate "
-                    "messageSuggestionConfig.content (subtitle alone is "
-                    "ignored when content is absent/present).",
+                    "INFORMATIONAL_MESSAGE should populate "
+                    "informationalResponseAction.messageSuggestionConfig."
+                    "content.",
                     wf_label,
                     step_id,
                 )
@@ -397,14 +424,15 @@ def _validate_step_action(
                      step_id)
                 continue
             has_tool = bool(
-                _pick(sa, "cesToolSpec", "ces_tool_spec", "cesToolsetSpec",
-                      "ces_toolset_spec", "tool"))
+                _pick(sa, "cesToolSpec", "ces_tool_spec", "toolsetTool",
+                      "toolset_tool", "cesToolsetSpec", "ces_toolset_spec",
+                      "tool"))
             if not has_tool:
                 _add(
                     issues,
                     "warning",
                     "MISSING_CES_TOOL_BINDING",
-                    "SYSTEM_ACTION step has no cesToolSpec / cesToolsetSpec.",
+                    "SYSTEM_ACTION step has no cesToolSpec / toolsetTool.",
                     wf_label,
                     step_id,
                 )

@@ -332,3 +332,34 @@ def test_strict_refs_and_allow_unresolved_refs() -> None:
     assert "{@TOOL:" not in payload["steps"][0]["actions"][0][
         "actionDescription"]
     assert "tool" not in payload["steps"][0]["actions"][0]
+
+
+def test_strip_read_only_fields_preserves_nested_variable_name() -> None:
+    wf = {
+        "name":
+            "projects/dev/locations/global/companionAgentWorkflows/w1",
+        "createTime":
+            "2026-01-01T00:00:00Z",
+        "steps": [{
+            "id":
+                "collect",
+            "type":
+                "INFORMATION_COLLECTION",
+            "actions": [{
+                "humanAgentAction": {
+                    "informationCollectionAction": {
+                        "variables": [{
+                            "name": "account_id",
+                            "stringType": {},
+                        }]
+                    }
+                }
+            }],
+        }],
+    }
+    rewritten = rewrite_resource_payload(wf, "dev", "global", "prod", "global")
+    assert "name" not in rewritten
+    assert "createTime" not in rewritten
+    var_name = rewritten["steps"][0]["actions"][0]["humanAgentAction"][
+        "informationCollectionAction"]["variables"][0]["name"]
+    assert var_name == "account_id"

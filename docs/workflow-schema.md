@@ -45,7 +45,7 @@ Completes when the human agent communicates the guidance.
   "actions": [
     {
       "humanAgentAction": {
-        "informationalMessageAction": {
+        "informationalResponseAction": {
           "messageSuggestionConfig": {
             "content": "Explain the standard 30-day return window to the customer.",
             "verbatim": false
@@ -187,4 +187,4 @@ Terminal step (`actions` and `transitions` must both be empty).
 - Each step may have **at most one** unconditional fallback transition (omitted `condition`).
 - Console-compatible `variableCondition` expressions support up to **3 clauses** joined by uppercase `AND` or `OR`, without parentheses `()`, and without word operators (`contains`, `startswith`, `endswith`, `in`, `like`, `matches`, `is`).
 - Numeric comparisons (`>`, `>=`, `<`, `<=`) are supported on `numberType` variables; `=` / `!=` (and `==` in API payloads) work across variable types.
-- `naturalLanguageCondition` is supported for LLM-evaluated branches without operator characters (`=`, `<`, `>`).
+- Plain English conditions without operator characters (`=`, `<`, `>`) or forbidden word operators are also placed in `variableCondition` for LLM-evaluated branching.

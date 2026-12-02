@@ -16,8 +16,11 @@ from agent_assist_migrator.models import (
 
 # Fields returned by Dialogflow/CES GET endpoints that must not be sent on
 # CREATE or PATCH (output-only or server-managed).
+# Note: "name" is top-level-only (nested objects like workflow variables and
+# OpenAPI schemas use "name" as a required input field).
+TOP_LEVEL_READ_ONLY_FIELDS: frozenset[str] = frozenset({"name"})
+
 READ_ONLY_FIELDS: frozenset[str] = frozenset({
-    "name",
     "createTime",
     "updateTime",
     "create_time",
@@ -412,17 +415,19 @@ def rewrite_reference_string(
     return out
 
 
-def strip_read_only_fields(obj: Any) -> Any:
+def strip_read_only_fields(obj: Any, depth: int = 0) -> Any:
     """Recursively strips output-only fields from a resource dict."""
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
             if k in READ_ONLY_FIELDS:
                 continue
-            cleaned[k] = strip_read_only_fields(v)
+            if depth == 0 and k in TOP_LEVEL_READ_ONLY_FIELDS:
+                continue
+            cleaned[k] = strip_read_only_fields(v, depth=depth + 1)
         return cleaned
     if isinstance(obj, list):
-        return [strip_read_only_fields(item) for item in obj]
+        return [strip_read_only_fields(item, depth=depth + 1) for item in obj]
     return obj
 
 
@@ -663,7 +668,8 @@ def clear_unresolved_references(
 
 def compute_update_mask(payload: dict[str, Any]) -> list[str]:
     """Computes a sorted Google FieldMask list from top-level mutable keys."""
-    return sorted(k for k in payload.keys() if k not in READ_ONLY_FIELDS)
+    excluded = READ_ONLY_FIELDS | TOP_LEVEL_READ_ONLY_FIELDS
+    return sorted(k for k in payload.keys() if k not in excluded)
 
 
 def detect_preflight_warnings(

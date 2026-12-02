@@ -178,7 +178,7 @@ def _parse_condition(
     if not decoded:
         nl = _clean_nl_label(edge_name)
         if nl and nl.lower() not in ("end", "continue", "done"):
-            return False, {"naturalLanguageCondition": nl}
+            return False, {"variableCondition": nl}
         return False, None
 
     # Attempt structured tw.local equality clause translation (up to 3 OR/AND).
@@ -206,11 +206,11 @@ def _parse_condition(
     matches = _JS_MATCH_RE.findall(decoded)
     nl_from_edge = _clean_nl_label(edge_name)
     if nl_from_edge:
-        return False, {"naturalLanguageCondition": nl_from_edge}
+        return False, {"variableCondition": nl_from_edge}
     if matches:
         tokens = " / ".join(matches)
-        return False, {"naturalLanguageCondition": f"Matches {tokens}"}
-    return False, {"naturalLanguageCondition": "Condition applies"}
+        return False, {"variableCondition": f"Matches {tokens}"}
+    return False, {"variableCondition": "Condition applies"}
 
 
 @dataclass
@@ -428,7 +428,7 @@ def convert_bpmn_file(
                 "Determine Scenario Path",
             "actions": [{
                 "humanAgentAction": {
-                    "informationalMessageAction": {
+                    "informationalResponseAction": {
                         "messageSuggestionConfig": {
                             "content":
                                 (f"Assess customer context for {display_name} "
@@ -492,7 +492,7 @@ def convert_bpmn_file(
                 spec["toolset"] = override["ces_toolset"]
                 if override.get("tool_id"):
                     spec["toolId"] = override["tool_id"]
-                sa_spec_key = "cesToolsetSpec"
+                sa_spec_key = "toolsetTool"
             sa_obj: dict[str, Any] = {
                 sa_spec_key: spec,
                 "displayDetails": {
@@ -550,7 +550,7 @@ def convert_bpmn_file(
                         t_name[:80],
                     "actions": [{
                         "humanAgentAction": {
-                            "informationalMessageAction": {
+                            "informationalResponseAction": {
                                 "messageSuggestionConfig": {
                                     "content":
                                         (combined_text or
@@ -621,7 +621,7 @@ def convert_bpmn_file(
                     t_name[:80],
                 "actions": [{
                     "humanAgentAction": {
-                        "informationalMessageAction": {
+                        "informationalResponseAction": {
                             "messageSuggestionConfig": {
                                 "content": combined_text or t_name,
                             }
@@ -703,8 +703,7 @@ def convert_bpmn_file(
                         transitions.append({
                             "targetStepId": norm_tgt,
                             "condition": {
-                                "naturalLanguageCondition":
-                                    f"Route to {norm_tgt}"
+                                "variableCondition": f"Route to {norm_tgt}"
                             },
                         })
                 elif len(conds) == 1:
@@ -718,18 +717,20 @@ def convert_bpmn_file(
                         for c in conds
                         if "variableCondition" in c
                     ]
-                    if len(vc_list) == len(conds) and len(vc_list) <= 3:
+                    if len(vc_list) == len(conds) and len(vc_list) <= 3 and all(
+                            any(op in v
+                                for op in ("=", "<", ">"))
+                            for v in vc_list):
                         merged = {"variableCondition": " OR ".join(vc_list)}
                     else:
                         nl_parts = [
-                            c.get("naturalLanguageCondition") or
-                            _clean_nl_label(en)
+                            c.get("variableCondition") or _clean_nl_label(en)
                             for c, (_, _, en) in zip(conds, edge_list)
                         ]
                         joined = " or ".join(p for p in nl_parts if p)
                         merged = {
-                            "naturalLanguageCondition": (joined or
-                                                         f"Route to {norm_tgt}")
+                            "variableCondition": (joined or
+                                                  f"Route to {norm_tgt}")
                         }
                     transitions.append({
                         "targetStepId": norm_tgt,
@@ -743,8 +744,7 @@ def convert_bpmn_file(
                         transitions.append({
                             "targetStepId": norm_tgt,
                             "condition": {
-                                "naturalLanguageCondition":
-                                    f"Route to {norm_tgt}"
+                                "variableCondition": f"Route to {norm_tgt}"
                             },
                         })
             # Guarantee non-default transitions precede any fallback default.
