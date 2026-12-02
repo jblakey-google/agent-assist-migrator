@@ -12,6 +12,7 @@ from agent_assist_migrator.models import (
     ActionOp,
     BundleWarning,
     ConfigBundle,
+    ConflictDecision,
     ConflictPolicy,
     ID_PRESERVING_TYPES,
     IMPORT_ORDER,
@@ -113,7 +114,7 @@ class TargetInventory:
             inv.project_number = client.get_project_number()
         return inv
 
-    def find_match(
+    def find_matches(
         self,
         resource_type: ResourceType,
         source_resource: dict[str, Any],
@@ -121,17 +122,24 @@ class TargetInventory:
         target_location: str,
         mapping: Optional[MappingConfig] = None,
         preserve_ids: bool = True,
-    ) -> Optional[dict[str, Any]]:
-        """Finds an existing matching resource in the target inventory."""
+        decision: Optional[ConflictDecision] = None,
+    ) -> list[dict[str, Any]]:
+        """Returns all matching target candidates (0, 1, or ambiguous >1)."""
         candidates = self.by_type.get(resource_type, [])
         src_name = source_resource.get("name", "")
+
+        # 0. Per-resource decision explicit bind target
+        if decision and decision.target:
+            for cand in candidates:
+                if cand.get("name") == decision.target:
+                    return [cand]
 
         # 1. Explicit resource_map target name
         if mapping and src_name in mapping.resource_map:
             mapped_name = mapping.resource_map[src_name]
             for cand in candidates:
                 if cand.get("name") == mapped_name:
-                    return cand
+                    return [cand]
 
         # 2. CES app map
         if resource_type == ResourceType.CES_APP and mapping:
@@ -139,7 +147,7 @@ class TargetInventory:
                 mapped_app = mapping.ces_app_map[src_name]
                 for cand in candidates:
                     if cand.get("name") == mapped_app:
-                        return cand
+                        return [cand]
 
         # 3. ID-preserving resources matched by exact ID
         src_id = get_resource_id(source_resource)
@@ -150,7 +158,7 @@ class TargetInventory:
                 f"{collection}/{src_id}")
             for cand in candidates:
                 if cand.get("name") == expected:
-                    return cand
+                    return [cand]
 
         # 4. Match by displayName / display_name
         display = (source_resource.get("displayName") or
@@ -161,25 +169,71 @@ class TargetInventory:
                 if (cand.get("displayName") or cand.get("display_name") or ""
                    ).strip() == display
             ]
-            if len(matches) == 1:
-                return matches[0]
+            if matches:
+                return matches
 
-        # 5. Generators have no displayName; match by unique description or ID
+        # 5. Generators have no displayName; match by ID or description
         if resource_type == ResourceType.GENERATOR:
             if src_id:
                 for cand in candidates:
                     if get_resource_id(cand) == src_id:
-                        return cand
+                        return [cand]
             desc = (source_resource.get("description") or "").strip()
             if desc:
                 matches = [
                     cand for cand in candidates
                     if (cand.get("description") or "").strip() == desc
                 ]
-                if len(matches) == 1:
-                    return matches[0]
+                if matches:
+                    return matches
 
+        return []
+
+    def find_match(
+        self,
+        resource_type: ResourceType,
+        source_resource: dict[str, Any],
+        target_project: str,
+        target_location: str,
+        mapping: Optional[MappingConfig] = None,
+        preserve_ids: bool = True,
+        decision: Optional[ConflictDecision] = None,
+        ignore_conflicts: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """Returns matching target resource (first if ``ignore_conflicts``)."""
+        matches = self.find_matches(
+            resource_type,
+            source_resource,
+            target_project=target_project,
+            target_location=target_location,
+            mapping=mapping,
+            preserve_ids=preserve_ids,
+            decision=decision,
+        )
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1 and ignore_conflicts:
+            return matches[0]
         return None
+
+
+def resolve_effective_policy(
+    src_name: str,
+    default_policy: ConflictPolicy,
+    decisions: Optional[dict[str, ConflictDecision]] = None,
+) -> tuple[ConflictPolicy, Optional[ConflictDecision]]:
+    """Resolves per-resource conflict policy with Gabe-doc aliases."""
+    dec = (decisions or {}).get(src_name)
+    if dec is None:
+        return default_policy, None
+    norm = dec.action.strip().lower().replace("_", "-")
+    if norm in ("overwrite", "update", "bind"):
+        return ConflictPolicy.UPDATE, dec
+    if norm in ("reuse", "skip"):
+        return ConflictPolicy.SKIP, dec
+    if norm == "create-new":
+        return ConflictPolicy.CREATE_NEW, dec
+    return default_policy, dec
 
 
 def ordered_items_for_type(bundle: ConfigBundle,
@@ -253,9 +307,21 @@ def find_missing_ces_children(
     return missing_tools, missing_toolsets
 
 
-def compute_plan_fingerprint(plan: MigrationPlan) -> str:
-    """Computes a deterministic SHA-256 fingerprint for drift verification."""
+def compute_plan_fingerprint(
+    plan: MigrationPlan,
+    bundle: Optional[ConfigBundle] = None,
+) -> str:
+    """Computes a deterministic SHA-256 fingerprint over plan and payloads."""
+    bundle_digest = ""
+    if bundle is not None:
+        raw_items = [ordered_items_for_type(bundle, rt) for rt in IMPORT_ORDER]
+        bundle_digest = hashlib.sha256(
+            json.dumps(raw_items, sort_keys=True,
+                       separators=(",", ":")).encode("utf-8")).hexdigest()
+
     canonical = {
+        "bundle_sha256":
+            bundle_digest,
         "source_project":
             plan.source_project,
         "source_location":
@@ -274,6 +340,7 @@ def compute_plan_fingerprint(plan: MigrationPlan) -> str:
             "source_name": a.source_name,
             "target_name": a.target_name,
             "changed_fields": a.changed_fields,
+            "payload": a.payload,
             "extra": a.extra,
         } for a in plan.actions],
     }
@@ -293,6 +360,8 @@ def build_migration_plan(
     allow_unresolved_refs: bool = False,
     preserve_target_fields: Optional[list[str]] = None,
     add_missing_tools: bool = False,
+    decisions: Optional[dict[str, ConflictDecision]] = None,
+    ignore_conflicts: bool = False,
 ) -> MigrationPlan:
     """Computes a dry-run migration plan against a target project/location.
 
@@ -404,16 +473,41 @@ def build_migration_plan(
                     ))
                 continue
 
+            eff_policy, dec = resolve_effective_policy(src_name,
+                                                       conflict_policy,
+                                                       decisions)
             existing = None
-            if conflict_policy != ConflictPolicy.CREATE_NEW:
-                existing = target_inv.find_match(
+            cand_names: list[str] = []
+            if eff_policy != ConflictPolicy.CREATE_NEW:
+                all_matches = target_inv.find_matches(
                     rtype,
                     item,
                     target_project=dst_project,
                     target_location=dst_location,
                     mapping=mapping,
                     preserve_ids=preserve_ids,
+                    decision=dec,
                 )
+                if len(all_matches) == 1:
+                    existing = all_matches[0]
+                elif len(all_matches) > 1:
+                    cand_names = [
+                        m.get("name", "") for m in all_matches if m.get("name")
+                    ]
+                    if ignore_conflicts:
+                        existing = all_matches[0]
+                    else:
+                        plan.warnings.append(
+                            BundleWarning(
+                                severity="error",
+                                resource_name=src_name or display,
+                                code="AMBIGUOUS_TARGET_MATCH",
+                                message=(
+                                    f"Multiple target matches found for "
+                                    f"{display!r}: " + ", ".join(cand_names) +
+                                    ". Resolve via --decisions-file, "
+                                    "mapping.json, or --ignore-conflicts."),
+                            ))
 
             desired_payload = rewrite_resource_payload(
                 item,
@@ -461,7 +555,7 @@ def build_migration_plan(
                 if src_name and existing_name:
                     projected_id_map[src_name] = existing_name
 
-                if conflict_policy == ConflictPolicy.SKIP:
+                if eff_policy == ConflictPolicy.SKIP:
                     plan.actions.append(
                         PlannedAction(
                             resource_type=rtype,
@@ -469,7 +563,9 @@ def build_migration_plan(
                             source_name=src_name,
                             target_name=existing_name,
                             display_name=display,
-                            reason="Exists in target (--on-conflict=skip)",
+                            reason=("Exists in target (--on-conflict=skip / "
+                                    "reuse)"),
+                            candidates=cand_names,
                         ))
                     continue
 
@@ -565,9 +661,8 @@ def build_migration_plan(
                                       bool(src_id))
                 if supports_custom_id:
                     chosen_id = (resolve_non_colliding_id(
-                        src_id, existing_ids_by_col[collection])
-                                 if conflict_policy == ConflictPolicy.CREATE_NEW
-                                 else src_id)
+                        src_id, existing_ids_by_col[collection]) if eff_policy
+                                 == ConflictPolicy.CREATE_NEW else src_id)
                     existing_ids_by_col[collection].add(chosen_id)
                     predicted_target = (
                         f"projects/{dst_project}/locations/{item_dst_loc}/"
@@ -599,7 +694,8 @@ def build_migration_plan(
                         payload=desired_payload,
                         reason="Not present in target",
                         extra=extra,
+                        candidates=cand_names,
                     ))
 
-    plan.fingerprint = compute_plan_fingerprint(plan)
+    plan.fingerprint = compute_plan_fingerprint(plan, bundle=bundle)
     return plan

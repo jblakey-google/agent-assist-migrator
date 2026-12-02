@@ -5,10 +5,27 @@ build-backend = "hatchling.build"
 [project]
 name = "agent-assist-migrator"
 version = "0.1.0"
-description = "CLI for exporting, planning, diffing, and migrating Dialogflow Conversation Profiles, Companion Agents, Workflows, Generators, Tools, and Knowledge Bases across GCP projects."
+description = "IaC-style CLI for exporting, validating, planning, diffing, and migrating Google Cloud Agent Assist Conversation Profiles, Companion Agents, Workflows, Tools, CES Apps, and Knowledge Bases across GCP projects."
 readme = "README.md"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = []
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/jblakey-google/agent-assist-migrator"
+Repository = "https://github.com/jblakey-google/agent-assist-migrator"
+Issues = "https://github.com/jblakey-google/agent-assist-migrator/issues"
 
 [project.scripts]
 aa-migrate = "agent_assist_migrator.cli:main"

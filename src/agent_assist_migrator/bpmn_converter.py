@@ -99,26 +99,32 @@ def _decode_b64_text(raw: str) -> str:
         return ""
 
 
+def _lang_tag_candidates(prefix: str, lang: str) -> tuple[str, ...]:
+    """Builds ordered XML tag names for ``lang`` with En/Fr fallbacks."""
+    short = (lang or "en").split("-")[0].strip().capitalize() or "En"
+    candidates = [f"{prefix}{short}", prefix, f"{prefix}En", f"{prefix}Fr"]
+    seen: list[str] = []
+    for tag in candidates:
+        if tag not in seen:
+            seen.append(tag)
+    return tuple(seen)
+
+
 def _parse_choice_options(
     elem: ET.Element,
     lang: str,
     b64_signalvalues: str,
 ) -> list[tuple[str, str]]:
     """Extracts ``(option_id, label)`` choices from stepSignals or base64."""
-    primary = "stepSignalsFr" if lang == "fr" else "stepSignalsEn"
-    fallback = "stepSignalsEn" if lang == "fr" else "stepSignalsFr"
     signals_html = ""
-    for child in elem:
-        ctag = _local_tag(child)
-        if ctag == primary and child.text and child.text.strip():
-            signals_html = child.text
-            break
-    if not signals_html:
+    for tag_name in _lang_tag_candidates("stepSignals", lang):
         for child in elem:
-            ctag = _local_tag(child)
-            if ctag == fallback and child.text and child.text.strip():
+            if _local_tag(
+                    child) == tag_name and child.text and child.text.strip():
                 signals_html = child.text
                 break
+        if signals_html:
+            break
 
     options: list[tuple[str, str]] = []
     if signals_html:
@@ -273,6 +279,8 @@ def convert_bpmn_file(
     tool_map: Optional[dict[str, Any]] = None,
     process_index: Optional[dict[str, BpmnProcessMeta]] = None,
     workflow_id: Optional[str] = None,
+    inline_subflows: bool = False,
+    _visited_procs: Optional[set[str]] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Converts one BPMN 2.0 XML file into a ``CompanionAgentWorkflow`` dict.
 
@@ -310,9 +318,7 @@ def convert_bpmn_file(
         fallback="workflow",
     )[:63]
 
-    desc_tags = (("serachDescriptionFr",
-                  "serachDescriptionEn") if lang == "fr" else
-                 ("serachDescriptionEn", "serachDescriptionFr"))
+    desc_tags = _lang_tag_candidates("serachDescription", lang)
     description = _pick_child_text(root, desc_tags) or raw_name
 
     nodes: dict[str, ET.Element] = {}
@@ -406,6 +412,7 @@ def convert_bpmn_file(
 
     # Build normalized steps map
     steps_map: dict[str, dict[str, Any]] = {}
+    subflow_targets: dict[str, BpmnProcessMeta] = {}
     stats = {
         "source_file": str(xml_path),
         "workflow_id": chosen_wf_id,
@@ -414,6 +421,7 @@ def convert_bpmn_file(
         "orphans_pruned": 0,
         "cycles_broken": 0,
         "nested_links": 0,
+        "subflows_inlined": 0,
         "system_actions": 0,
         "manual_actions": 0,
     }
@@ -460,10 +468,8 @@ def convert_bpmn_file(
         b64_sig = elem.attrib.get("signalvalues", "").strip()
         toolkit = elem.attrib.get("toolkit", "").strip()
 
-        q_tags = (("stepQuestionFr", "stepQuestionEn") if lang == "fr" else
-                  ("stepQuestionEn", "stepQuestionFr"))
-        b_tags = (("stepBodyFr", "stepBodyEn") if lang == "fr" else
-                  ("stepBodyEn", "stepBodyFr"))
+        q_tags = _lang_tag_candidates("stepQuestion", lang)
+        b_tags = _lang_tag_candidates("stepBody", lang)
         question_txt = _pick_child_text(elem, q_tags)
         body_txt = _pick_child_text(elem, b_tags)
         combined_text = "\n".join(
@@ -522,10 +528,16 @@ def convert_bpmn_file(
             }
             continue
 
-        # 2. Blueprint Link -> NESTED_WORKFLOW (single-level only) or handoff
+        # 2. Blueprint Link -> inlined subflow, NESTED_WORKFLOW, or handoff
         if t_type == "link":
             linked_proc = _decode_b64_text(b64_sig)
             linked_meta = (process_index or {}).get(linked_proc)
+            if (inline_subflows and linked_meta and
+                    linked_meta.process_id != proc_id and
+                    linked_meta.process_id not in (_visited_procs or set())):
+                subflow_targets[sid] = linked_meta
+                steps_map[sid] = {"id": sid, "type": "INFORMATIONAL_MESSAGE"}
+                continue
             if (linked_meta and linked_meta.process_id != proc_id and
                     not linked_meta.has_links):
                 stats["nested_links"] += 1
@@ -631,7 +643,15 @@ def convert_bpmn_file(
             }
             continue
 
-        # 5. Default function/setvar/external task -> MANUAL_ACTION
+        # 5. Default function/setvar/external task -> inlined or MANUAL_ACTION
+        sub_meta = (process_index or {}).get(sub_proc_uuid)
+        if (inline_subflows and not override and sub_meta and
+                sub_meta.process_id != proc_id and
+                sub_meta.process_id not in (_visited_procs or set())):
+            subflow_targets[sid] = sub_meta
+            steps_map[sid] = {"id": sid, "type": "INFORMATIONAL_MESSAGE"}
+            continue
+
         stats["manual_actions"] += 1
         toolkit_note = f" [{toolkit}]" if toolkit else ""
         details = combined_text or f"Perform task{toolkit_note}: {t_name}"
@@ -754,6 +774,82 @@ def convert_bpmn_file(
 
         step["transitions"] = transitions
 
+    # Optionally unfurl/inline single-level or multi-level subflows into DAG.
+    if inline_subflows and subflow_targets:
+        seen_procs = set(_visited_procs or set())
+        if proc_id:
+            seen_procs.add(proc_id)
+        for sub_sid, sub_meta in list(subflow_targets.items()):
+            parent_step = steps_map.get(sub_sid)
+            if not parent_step:
+                continue
+            parent_next = parent_step.get("transitions") or [{
+                "targetStepId": "end"
+            }]
+            fallback_next = parent_next[0].get("targetStepId", "end")
+            child_wf, _ = convert_bpmn_file(
+                sub_meta.path,
+                project_id=project_id,
+                location=location,
+                lang=lang,
+                tool_map=tool_map,
+                process_index=process_index,
+                inline_subflows=True,
+                _visited_procs=seen_procs,
+            )
+            child_steps = [
+                cs for cs in child_wf.get("steps", []) if cs.get("id") != "end"
+            ]
+            if not child_steps:
+                # Rewire directly around empty subflow.
+                replacement_target = fallback_next
+            else:
+                stats["subflows_inlined"] += 1
+                prefix = f"{sub_sid}__"
+                child_root = child_wf["rootStepId"]
+                replacement_target = f"{prefix}{child_root}"
+                for cs in child_steps:
+                    cs_id = cs["id"]
+                    new_id = f"{prefix}{cs_id}"
+                    new_step = json.loads(json.dumps(cs))
+                    new_step["id"] = new_id
+                    new_trs: list[dict[str, Any]] = []
+                    for tr in new_step.get("transitions", []):
+                        tgt = tr.get("targetStepId", "end")
+                        if tgt == "end":
+                            # Splice child terminal edge cleanly back to parent
+                            # continuation target (preserving parent edges).
+                            if "condition" in tr:
+                                new_trs.append({
+                                    "targetStepId": fallback_next,
+                                    "condition": tr["condition"],
+                                })
+                            else:
+                                new_trs.extend(
+                                    json.loads(json.dumps(parent_next)))
+                        else:
+                            new_tr = dict(tr)
+                            new_tr["targetStepId"] = f"{prefix}{tgt}"
+                            new_trs.append(new_tr)
+                    # Deduplicate targetStepId edges created by splice.
+                    dedup_trs: list[dict[str, Any]] = []
+                    seen_tgt: set[str] = set()
+                    for tr in new_trs:
+                        tid = tr["targetStepId"]
+                        if tid not in seen_tgt:
+                            seen_tgt.add(tid)
+                            dedup_trs.append(tr)
+                    new_step["transitions"] = dedup_trs
+                    steps_map[new_id] = new_step
+
+            if root_step_id == sub_sid:
+                root_step_id = replacement_target
+            for other in steps_map.values():
+                for tr in other.get("transitions", []):
+                    if tr.get("targetStepId") == sub_sid:
+                        tr["targetStepId"] = replacement_target
+            steps_map.pop(sub_sid, None)
+
     # Enforce strict DAG & reachability from root_step_id.
     reachable_order: list[str] = []
     visiting: set[str] = set()
@@ -804,16 +900,7 @@ def convert_bpmn_file(
     return workflow_json, stats
 
 
-def convert_bpmn_batch(
-    input_paths: list[Path],
-    output_dir: Path,
-    *,
-    project_id: str = "PROJECT_ID",
-    location: str = "global",
-    lang: str = "en",
-    tool_map_path: Optional[Path] = None,
-) -> dict[str, Any]:
-    """Converts BPMN XML file(s) or directories into validated JSON."""
+def _collect_xml_files(input_paths: list[Path]) -> list[Path]:
     xml_files: list[Path] = []
     for p in input_paths:
         if not p.exists():
@@ -822,10 +909,92 @@ def convert_bpmn_batch(
             xml_files.extend(sorted(p.glob("*.xml")))
         else:
             xml_files.append(p)
-
     if not xml_files:
         raise ValueError("No .xml files found in given BPMN input path(s).")
+    return xml_files
 
+
+def generate_tool_map_template(
+    input_paths: list[Path],
+    output_path: Path,
+) -> dict[str, Any]:
+    """Scans BPMN XMLs and builds a frequency-ranked ``tool_map.json``."""
+    xml_files = _collect_xml_files(input_paths)
+    counts: dict[str, dict[str, Any]] = {}
+    for xml_file in xml_files:
+        try:
+            root = ET.parse(xml_file).getroot()
+        except ET.ParseError:
+            continue
+        wf_name = xml_file.stem
+        for elem in root.iter():
+            ltag = _local_tag(elem)
+            if ltag == "process":
+                wf_name = (elem.attrib.get("name") or wf_name).strip()
+            elif ltag in ("task", "userTask", "serviceTask"):
+                t_type = (elem.attrib.get("type") or "").strip().lower()
+                if t_type not in ("function", "setvar", "link", ""):
+                    continue
+                t_name = (elem.attrib.get("name") or "").strip()
+                if not t_name:
+                    continue
+                entry = counts.setdefault(
+                    t_name, {
+                        "count": 0,
+                        "type": t_type or "function",
+                        "toolkit": elem.attrib.get("toolkit", ""),
+                        "processids": [],
+                        "taskids": [],
+                        "sample_workflows": [],
+                    })
+                entry["count"] += 1
+                pid = elem.attrib.get("processid", "").strip()
+                if pid and pid not in entry["processids"]:
+                    entry["processids"].append(pid)
+                tid = elem.attrib.get("taskid", "").strip()
+                if tid and tid not in entry["taskids"]:
+                    entry["taskids"].append(tid)
+                if wf_name not in entry["sample_workflows"] and len(
+                        entry["sample_workflows"]) < 5:
+                    entry["sample_workflows"].append(wf_name)
+
+    template: dict[str, Any] = {
+        "_comment":
+            ("Map recurring BPMN function/link tasks to CES tools "
+             "(ces_tool / ces_toolset + output_variables) or action='drop'. "
+             "Unmapped entries default to MANUAL_ACTION."),
+    }
+    for t_name, meta in sorted(counts.items(),
+                               key=lambda kv: (-kv[1]["count"], kv[0])):
+        if t_name.lower() in _BOILERPLATE_TASK_NAMES:
+            template[t_name] = {"action": "drop", "_occurrences": meta["count"]}
+        else:
+            template[t_name] = {
+                "_occurrences": meta["count"],
+                "_type": meta["type"],
+                "_toolkit": meta["toolkit"],
+                "_sample_workflows": meta["sample_workflows"],
+                "ces_tool": "",
+                "output_variables": [],
+            }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(template, indent=2) + "\n",
+                           encoding="utf-8")
+    return template
+
+
+def convert_bpmn_batch(
+    input_paths: list[Path],
+    output_dir: Path,
+    *,
+    project_id: str = "PROJECT_ID",
+    location: str = "global",
+    lang: str = "en",
+    tool_map_path: Optional[Path] = None,
+    inline_subflows: bool = False,
+) -> dict[str, Any]:
+    """Converts BPMN XML file(s) or directories into validated JSON."""
+    xml_files = _collect_xml_files(input_paths)
     tool_map: dict[str, Any] = {}
     if tool_map_path:
         tool_map = json.loads(tool_map_path.read_text(encoding="utf-8"))
@@ -833,24 +1002,37 @@ def convert_bpmn_batch(
     proc_index = index_bpmn_directory(xml_files)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    langs = ["en", "fr"] if lang.lower() == "both" else [lang]
     workflows: list[dict[str, Any]] = []
     per_file_stats: list[dict[str, Any]] = []
     for xml_file in xml_files:
-        wf_json, stats = convert_bpmn_file(
-            xml_file,
-            project_id=project_id,
-            location=location,
-            lang=lang,
-            tool_map=tool_map,
-            process_index=proc_index,
-        )
-        wf_id = stats["workflow_id"]
-        out_file = output_dir / f"{wf_id}.json"
-        out_file.write_text(json.dumps(wf_json, indent=2) + "\n",
-                            encoding="utf-8")
-        stats["output_file"] = str(out_file)
-        workflows.append(wf_json)
-        per_file_stats.append(stats)
+        for active_lang in langs:
+            wf_override = None
+            wf_json, stats = convert_bpmn_file(
+                xml_file,
+                project_id=project_id,
+                location=location,
+                lang=active_lang,
+                tool_map=tool_map,
+                process_index=proc_index,
+                inline_subflows=inline_subflows,
+                workflow_id=wf_override,
+            )
+            wf_id = stats["workflow_id"]
+            if len(langs) > 1:
+                wf_id = f"{wf_id}_{active_lang}"[:63]
+                wf_json["name"] = (f"projects/{project_id}/locations/"
+                                   f"{location}/companionAgentWorkflows/"
+                                   f"{wf_id}")
+                base_dn = wf_json["displayName"][:58]
+                wf_json["displayName"] = f"{base_dn} ({active_lang})"
+                stats["workflow_id"] = wf_id
+            out_file = output_dir / f"{wf_id}.json"
+            out_file.write_text(json.dumps(wf_json, indent=2) + "\n",
+                                encoding="utf-8")
+            stats["output_file"] = str(out_file)
+            workflows.append(wf_json)
+            per_file_stats.append(stats)
 
     batch_report = validate_workflow_batch(workflows)
     summary = {
@@ -864,6 +1046,8 @@ def convert_bpmn_batch(
             sum(s["orphans_pruned"] for s in per_file_stats),
         "total_cycles_broken":
             sum(s["cycles_broken"] for s in per_file_stats),
+        "total_subflows_inlined":
+            sum(s["subflows_inlined"] for s in per_file_stats),
         "batch_errors": [i.__dict__ for i in batch_report.errors],
         "batch_warnings": [i.__dict__ for i in batch_report.warnings],
         "files":

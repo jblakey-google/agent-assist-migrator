@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Optional
 
+from agent_assist_migrator.bundle import save_id_map
 from agent_assist_migrator.client import ApiError, DialogflowRestClient
 from agent_assist_migrator.models import (
     ConfigBundle,
+    ConflictDecision,
     ConflictPolicy,
     ID_PRESERVING_TYPES,
     IdMap,
@@ -17,6 +20,7 @@ from agent_assist_migrator.models import (
 from agent_assist_migrator.planner import (
     find_missing_ces_children,
     ordered_items_for_type,
+    resolve_effective_policy,
     TargetInventory,
 )
 from agent_assist_migrator.rewriter import (
@@ -29,6 +33,7 @@ from agent_assist_migrator.rewriter import (
     get_resource_id,
     get_resource_location,
     resolve_non_colliding_id,
+    rewrite_ces_app_content_zip,
     rewrite_resource_payload,
     strip_unsupported_profile_features,
 )
@@ -41,6 +46,7 @@ def _create_resource(
     source_item: dict[str, Any],
     preserve_ids: bool,
     chosen_id: Optional[str] = None,
+    app_content_b64: Optional[str] = None,
 ) -> dict[str, Any]:
     """Dispatches resource creation to the appropriate REST endpoint."""
     src_id = (chosen_id if chosen_id is not None else
@@ -53,8 +59,10 @@ def _create_resource(
         ces_loc = get_resource_location(source_item.get("name", ""))
         ces_client = (client if not ces_loc or ces_loc == client.location else
                       client.for_scope(client.project_id, ces_loc))
+        content = (app_content_b64 if app_content_b64 is not None else
+                   source_item.get("appContent", ""))
         return ces_client.import_ces_app(
-            app_content_b64=source_item.get("appContent", ""),
+            app_content_b64=content,
             display_name=payload.get("displayName"),
             app_id=src_id or None,
         )
@@ -101,6 +109,24 @@ def _patch_resource(
     raise ValueError(f"PATCH not supported for resource type: {rtype}")
 
 
+def _flush_state(id_map: IdMap, state_out: Optional[Path]) -> None:
+    """Persists ``id_map`` incrementally if ``state_out`` is configured."""
+    if state_out is not None:
+        save_id_map(id_map, state_out)
+
+
+def _ensure_workflow_live(client: DialogflowRestClient, wf_name: str) -> None:
+    """Publishes a skipped workflow if it has no live published version yet."""
+    try:
+        versions = client.list_workflow_versions(wf_name)
+    except ApiError as err:
+        if err.status_code in (404, 405, 501):
+            return
+        raise
+    if not any(v.get("live") is True for v in versions):
+        client.publish_workflow(wf_name)
+
+
 def _sync_knowledge_base_documents(
     client: DialogflowRestClient,
     src_docs: list[dict[str, Any]],
@@ -110,8 +136,9 @@ def _sync_knowledge_base_documents(
     mapping: MappingConfig,
     id_map: IdMap,
     conflict_policy: ConflictPolicy,
+    state_out: Optional[Path] = None,
 ) -> None:
-    """Creates missing Documents inside a newly created or matched KB."""
+    """Creates missing Documents and overwrites changed ones on UPDATE."""
     if not src_docs:
         return
     existing_docs = client.list_documents(target_kb_name)
@@ -123,21 +150,6 @@ def _sync_knowledge_base_documents(
     for doc in src_docs:
         src_doc_name = doc.get("name", "")
         doc_display = (doc.get("displayName") or "").strip()
-        existing = (by_display.get(doc_display)
-                    if conflict_policy != ConflictPolicy.CREATE_NEW and
-                    doc_display else None)
-        if existing is not None:
-            if src_doc_name and existing.get("name"):
-                id_map.resources[src_doc_name] = existing["name"]
-            id_map.applied.append({
-                "type": "document",
-                "operation": "SKIP",
-                "source": src_doc_name,
-                "target": existing.get("name", ""),
-                "display_name": doc_display,
-            })
-            continue
-
         doc_payload = rewrite_resource_payload(
             doc,
             src_project=src_project,
@@ -148,6 +160,54 @@ def _sync_knowledge_base_documents(
             mapping=mapping,
             strip_readonly=True,
         )
+        existing = (by_display.get(doc_display)
+                    if conflict_policy != ConflictPolicy.CREATE_NEW and
+                    doc_display else None)
+        if existing is not None:
+            existing_name = existing.get("name", "")
+            if src_doc_name and existing_name:
+                id_map.resources[src_doc_name] = existing_name
+            desired_norm = canonicalize_for_diff(
+                doc_payload,
+                src_project=client.project_id,
+                src_location=client.location,
+                dst_project=client.project_id,
+                dst_location=client.location,
+            )
+            existing_norm = canonicalize_for_diff(
+                existing,
+                src_project=client.project_id,
+                src_location=client.location,
+                dst_project=client.project_id,
+                dst_location=client.location,
+            )
+            if (conflict_policy == ConflictPolicy.UPDATE and
+                    diff_dicts(desired_norm, existing_norm) and existing_name):
+                client.delete_document(target_kb_name, existing_name)
+                created_doc = client.create_document(target_kb_name,
+                                                     doc_payload)
+                target_doc_name = created_doc.get("name", "")
+                if src_doc_name and target_doc_name:
+                    id_map.resources[src_doc_name] = target_doc_name
+                id_map.applied.append({
+                    "type": "document",
+                    "operation": "UPDATE",
+                    "source": src_doc_name,
+                    "target": target_doc_name,
+                    "display_name": doc_display,
+                })
+                _flush_state(id_map, state_out)
+                continue
+
+            id_map.applied.append({
+                "type": "document",
+                "operation": "SKIP",
+                "source": src_doc_name,
+                "target": existing_name,
+                "display_name": doc_display,
+            })
+            continue
+
         created_doc = client.create_document(target_kb_name, doc_payload)
         target_doc_name = created_doc.get("name", "")
         if src_doc_name and target_doc_name:
@@ -159,6 +219,7 @@ def _sync_knowledge_base_documents(
             "target": target_doc_name,
             "display_name": doc_display,
         })
+        _flush_state(id_map, state_out)
 
 
 def _sync_ces_missing_children(
@@ -246,6 +307,9 @@ def import_bundle(
     allow_unresolved_refs: bool = False,
     preserve_target_fields: Optional[list[str]] = None,
     add_missing_tools: bool = False,
+    decisions: Optional[dict[str, ConflictDecision]] = None,
+    ignore_conflicts: bool = False,
+    state_out: Optional[Path] = None,
 ) -> IdMap:
     """Imports a ``ConfigBundle`` into a target project/location.
 
@@ -328,9 +392,12 @@ def import_bundle(
         for item in items:
             src_name = item.get("name", "")
             display = get_display_name(item)
+            eff_policy, dec = resolve_effective_policy(src_name,
+                                                       conflict_policy,
+                                                       decisions)
 
             existing = None
-            if conflict_policy != ConflictPolicy.CREATE_NEW:
+            if eff_policy != ConflictPolicy.CREATE_NEW:
                 existing = target_inv.find_match(
                     rtype,
                     item,
@@ -338,6 +405,8 @@ def import_bundle(
                     target_location=dst_location,
                     mapping=mapping,
                     preserve_ids=preserve_ids,
+                    decision=dec,
+                    ignore_conflicts=ignore_conflicts,
                 )
 
             payload = rewrite_resource_payload(
@@ -381,7 +450,7 @@ def import_bundle(
                 if src_name and target_name:
                     id_map.resources[src_name] = target_name
 
-                if conflict_policy == ConflictPolicy.SKIP:
+                if eff_policy == ConflictPolicy.SKIP:
                     id_map.applied.append({
                         "type": rtype.value,
                         "operation": "SKIP",
@@ -389,6 +458,9 @@ def import_bundle(
                         "target": target_name,
                         "display_name": display,
                     })
+                    if (rtype == ResourceType.COMPANION_AGENT_WORKFLOW and
+                            publish_workflows and target_name):
+                        _ensure_workflow_live(target_client, target_name)
                     if rtype == ResourceType.KNOWLEDGE_BASE:
                         _sync_knowledge_base_documents(
                             target_client,
@@ -398,8 +470,10 @@ def import_bundle(
                             src_location,
                             mapping,
                             id_map,
-                            conflict_policy,
+                            eff_policy,
+                            state_out=state_out,
                         )
+                    _flush_state(id_map, state_out)
                     continue
 
                 if rtype == ResourceType.CES_APP:
@@ -421,6 +495,7 @@ def import_bundle(
                         "target": target_name,
                         "display_name": display,
                     })
+                    _flush_state(id_map, state_out)
                     continue
 
                 existing_for_diff = existing
@@ -456,6 +531,10 @@ def import_bundle(
                         "target": target_name,
                         "display_name": display,
                     })
+                    if (rtype == ResourceType.COMPANION_AGENT_WORKFLOW and
+                            publish_workflows and target_name):
+                        _ensure_workflow_live(target_client, target_name)
+                    _flush_state(id_map, state_out)
                 else:
                     try:
                         updated = _patch_resource(target_client, rtype,
@@ -473,6 +552,7 @@ def import_bundle(
                         if (rtype == ResourceType.COMPANION_AGENT_WORKFLOW and
                                 publish_workflows and target_name):
                             target_client.publish_workflow(target_name)
+                        _flush_state(id_map, state_out)
                     except ApiError as err:
                         if (rtype == ResourceType.COMPANION_AGENT_WORKFLOW and
                                 err.status_code in (404, 405, 501)):
@@ -495,7 +575,8 @@ def import_bundle(
                         src_location,
                         mapping,
                         id_map,
-                        conflict_policy,
+                        eff_policy,
+                        state_out=state_out,
                     )
             else:
                 chosen_id: Optional[str] = None
@@ -503,9 +584,36 @@ def import_bundle(
                 if preserve_ids and src_id and (rtype in ID_PRESERVING_TYPES or
                                                 rtype == ResourceType.CES_APP):
                     chosen_id = (resolve_non_colliding_id(
-                        src_id, existing_ids_by_type[rtype]) if conflict_policy
+                        src_id, existing_ids_by_type[rtype]) if eff_policy
                                  == ConflictPolicy.CREATE_NEW else src_id)
                     existing_ids_by_type[rtype].add(chosen_id)
+                elif (eff_policy == ConflictPolicy.CREATE_NEW and
+                      rtype in (ResourceType.CONVERSATION_PROFILE,
+                                ResourceType.KNOWLEDGE_BASE) and
+                      not ignore_conflicts and "displayName" in payload):
+                    existing_names = {
+                        (c.get("displayName") or "").strip()
+                        for c in target_inv.by_type.get(rtype, [])
+                    }
+                    base_dn = str(payload["displayName"]).strip()
+                    if base_dn in existing_names:
+                        copy_idx = 1
+                        while f"{base_dn} (copy {copy_idx})" in existing_names:
+                            copy_idx += 1
+                        payload["displayName"] = f"{base_dn} (copy {copy_idx})"
+
+                rewritten_zip_b64: Optional[str] = None
+                if rtype == ResourceType.CES_APP:
+                    ces_loc = get_resource_location(src_name) or dst_location
+                    rewritten_zip_b64, _ = rewrite_ces_app_content_zip(
+                        item.get("appContent", ""),
+                        src_project=src_project,
+                        src_location=src_location,
+                        dst_project=dst_project,
+                        dst_location=ces_loc,
+                        id_map=id_map.resources,
+                        mapping=mapping,
+                    )
 
                 created = _create_resource(
                     target_client,
@@ -514,6 +622,7 @@ def import_bundle(
                     item,
                     preserve_ids=preserve_ids,
                     chosen_id=chosen_id,
+                    app_content_b64=rewritten_zip_b64,
                 )
                 target_name = created.get("name", "")
                 if src_name and target_name:
@@ -534,10 +643,57 @@ def import_bundle(
                         src_location,
                         mapping,
                         id_map,
-                        conflict_policy,
+                        eff_policy,
+                        state_out=state_out,
                     )
                 if (rtype == ResourceType.COMPANION_AGENT_WORKFLOW and
                         publish_workflows and target_name):
                     target_client.publish_workflow(target_name)
+                _flush_state(id_map, state_out)
 
     return id_map
+
+
+def rollback_from_id_map(
+    id_map: IdMap,
+    target_client: DialogflowRestClient,
+) -> list[str]:
+    """Deletes ``CREATE``d resources recorded in ``id_map`` in reverse order."""
+    deleted: list[str] = []
+    for entry in reversed(id_map.applied):
+        if entry.get("operation") != "CREATE":
+            continue
+        rtype_val = entry.get("type", "")
+        target = entry.get("target", "")
+        if not target:
+            continue
+        try:
+            if rtype_val == ResourceType.CONVERSATION_PROFILE.value:
+                target_client.delete_conversation_profile(target)
+            elif rtype_val == ResourceType.COMPANION_AGENT.value:
+                target_client.delete_companion_agent(target)
+            elif rtype_val == ResourceType.GENERATOR.value:
+                target_client.delete_generator(target)
+            elif rtype_val == ResourceType.COMPANION_AGENT_WORKFLOW.value:
+                target_client.delete_workflow(target, force=True)
+            elif rtype_val == ResourceType.CES_APP.value:
+                loc = get_resource_location(target) or target_client.location
+                ces_client = (target_client if loc == target_client.location
+                              else target_client.for_scope(
+                                  target_client.project_id, loc))
+                ces_client.delete_ces_app(target)
+            elif rtype_val == ResourceType.TOOL.value:
+                target_client.delete_tool(target)
+            elif rtype_val == ResourceType.KNOWLEDGE_BASE.value:
+                target_client.delete_knowledge_base(target, force=True)
+            elif rtype_val == "document":
+                # projects/{p}/locations/{l}/knowledgeBases/{kb}/documents/{d}
+                kb_name = target.split("/documents/")[0]
+                target_client.delete_document(kb_name, target)
+            else:
+                continue
+            deleted.append(target)
+        except ApiError as err:
+            if not err.is_not_found():
+                raise
+    return deleted

@@ -11,20 +11,28 @@ import tempfile
 from typing import Any, Callable, Optional
 
 from agent_assist_migrator.auth import AuthError
-from agent_assist_migrator.bpmn_converter import convert_bpmn_batch
+from agent_assist_migrator.bpmn_converter import (
+    convert_bpmn_batch,
+    generate_tool_map_template,
+)
 from agent_assist_migrator.bundle import (
     generate_mapping_template,
     load_bundle,
+    load_decisions_file,
+    load_id_map,
     load_mapping_config,
     save_bundle,
-    save_id_map,
 )
 from agent_assist_migrator.client import ApiError, DialogflowRestClient
 from agent_assist_migrator.crawler import export_bundle
-from agent_assist_migrator.importer import import_bundle
+from agent_assist_migrator.importer import (
+    import_bundle,
+    rollback_from_id_map,
+)
 from agent_assist_migrator.models import (
     ActionOp,
     ConfigBundle,
+    ConflictDecision,
     ConflictPolicy,
     MappingConfig,
     MigrationPlan,
@@ -81,6 +89,7 @@ def _plan_to_dict(plan: MigrationPlan) -> dict[str, Any]:
             "display_name": a.display_name,
             "reason": a.reason,
             "changed_fields": a.changed_fields,
+            "candidates": a.candidates,
             "extra": a.extra,
         } for a in plan.actions],
     }
@@ -225,6 +234,49 @@ def _cmd_init_map(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_optional_decisions(
+    decisions_file: Optional[str],) -> dict[str, ConflictDecision]:
+    """Loads ``ConflictDecision`` map if ``decisions_file`` is given."""
+    if not decisions_file:
+        return {}
+    return load_decisions_file(Path(decisions_file))
+
+
+def _prompt_interactive_decisions(
+    plan: MigrationPlan,
+    existing_decisions: dict[str, ConflictDecision],
+) -> dict[str, ConflictDecision]:
+    """Interactively asks how to handle each conflict or ambiguous match."""
+    decisions = dict(existing_decisions)
+    for act in plan.actions:
+        if act.source_name in decisions:
+            continue
+        is_ambig = bool(act.candidates)
+        if not is_ambig and act.operation != ActionOp.UPDATE:
+            continue
+        print(f"\nConflict for {act.resource_type.value} {act.display_name!r}:")
+        if is_ambig:
+            for idx, cand in enumerate(act.candidates, start=1):
+                print(f"  {idx}. {cand}")
+        else:
+            print(f"  Target: {act.target_name} ({act.reason})")
+        extra_opt = " / target #" if is_ambig else ""
+        choice = input("Choose [o]verwrite / [r]euse(skip) / [c]reate-new"
+                       f"{extra_opt}: ").strip().lower()
+        if is_ambig and choice.isdigit():
+            c_idx = int(choice) - 1
+            if 0 <= c_idx < len(act.candidates):
+                decisions[act.source_name] = ConflictDecision(
+                    action="bind", target=act.candidates[c_idx])
+        elif choice in ("r", "reuse", "s", "skip"):
+            decisions[act.source_name] = ConflictDecision(action="reuse")
+        elif choice in ("c", "create", "create-new"):
+            decisions[act.source_name] = ConflictDecision(action="create-new")
+        elif choice in ("o", "overwrite", "u", "update"):
+            decisions[act.source_name] = ConflictDecision(action="overwrite")
+    return decisions
+
+
 def _cmd_plan(args: argparse.Namespace, build_client: ClientBuilder) -> int:
     """Handles ``aa-migrate plan``."""
     bundle = load_bundle(Path(args.bundle))
@@ -232,6 +284,7 @@ def _cmd_plan(args: argparse.Namespace, build_client: ClientBuilder) -> int:
     target_client = build_client(args.target_project, target_location,
                                  args.auth_mode, args.quota_project)
     mapping = _load_optional_mapping(args.map_file)
+    decisions = _load_optional_decisions(args.decisions_file)
     plan = build_migration_plan(
         bundle,
         target_client,
@@ -243,6 +296,8 @@ def _cmd_plan(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         allow_unresolved_refs=args.allow_unresolved_refs,
         preserve_target_fields=args.preserve_target_fields,
         add_missing_tools=args.add_missing_tools,
+        decisions=decisions,
+        ignore_conflicts=args.ignore_conflicts,
     )
     if args.out:
         out_path = Path(args.out)
@@ -270,8 +325,12 @@ def _execute_plan_and_import(
     preserve_target_fields: Optional[list[str]] = None,
     add_missing_tools: bool = False,
     plan_file: Optional[str] = None,
+    decisions: Optional[dict[str, ConflictDecision]] = None,
+    ignore_conflicts: bool = False,
+    interactive: bool = False,
 ) -> int:
     """Shared execution path for ``import`` and ``migrate``."""
+    decisions = dict(decisions or {})
     plan = build_migration_plan(
         bundle,
         target_client,
@@ -283,7 +342,26 @@ def _execute_plan_and_import(
         allow_unresolved_refs=allow_unresolved_refs,
         preserve_target_fields=preserve_target_fields,
         add_missing_tools=add_missing_tools,
+        decisions=decisions,
+        ignore_conflicts=ignore_conflicts,
     )
+
+    if interactive and not dry_run and not as_json:
+        decisions = _prompt_interactive_decisions(plan, decisions)
+        plan = build_migration_plan(
+            bundle,
+            target_client,
+            conflict_policy=conflict_policy,
+            preserve_ids=preserve_ids,
+            strip_unsupported_features=strip_unsupported_features,
+            mapping=mapping,
+            strict_refs=strict_refs,
+            allow_unresolved_refs=allow_unresolved_refs,
+            preserve_target_fields=preserve_target_fields,
+            add_missing_tools=add_missing_tools,
+            decisions=decisions,
+            ignore_conflicts=ignore_conflicts,
+        )
 
     if plan_file:
         saved = json.loads(Path(plan_file).read_text(encoding="utf-8"))
@@ -302,7 +380,7 @@ def _execute_plan_and_import(
     if not as_json:
         _print_plan(plan, as_json=False)
 
-    if not assume_yes and not _confirm_apply(plan):
+    if not assume_yes and not ignore_conflicts and not _confirm_apply(plan):
         print("Aborted.", file=sys.stderr)
         return 1
 
@@ -317,9 +395,10 @@ def _execute_plan_and_import(
         allow_unresolved_refs=allow_unresolved_refs,
         preserve_target_fields=preserve_target_fields,
         add_missing_tools=add_missing_tools,
+        decisions=decisions,
+        ignore_conflicts=ignore_conflicts,
+        state_out=Path(state_out) if state_out else None,
     )
-    if state_out:
-        save_id_map(id_map, Path(state_out))
 
     if as_json:
         print(json.dumps(asdict(id_map), indent=2))
@@ -347,6 +426,7 @@ def _cmd_import(args: argparse.Namespace, build_client: ClientBuilder) -> int:
     target_client = build_client(args.target_project, target_location,
                                  args.auth_mode, args.quota_project)
     mapping = _load_optional_mapping(args.map_file)
+    decisions = _load_optional_decisions(args.decisions_file)
     return _execute_plan_and_import(
         bundle=bundle,
         target_client=target_client,
@@ -364,6 +444,9 @@ def _cmd_import(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         preserve_target_fields=args.preserve_target_fields,
         add_missing_tools=args.add_missing_tools,
         plan_file=args.plan_file,
+        decisions=decisions,
+        ignore_conflicts=args.ignore_conflicts,
+        interactive=args.interactive,
     )
 
 
@@ -396,6 +479,7 @@ def _cmd_migrate(args: argparse.Namespace, build_client: ClientBuilder) -> int:
     target_client = build_client(args.target_project, target_location,
                                  args.auth_mode, args.quota_project)
     mapping = _load_optional_mapping(args.map_file)
+    decisions = _load_optional_decisions(args.decisions_file)
     return _execute_plan_and_import(
         bundle=bundle,
         target_client=target_client,
@@ -412,6 +496,9 @@ def _cmd_migrate(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         allow_unresolved_refs=args.allow_unresolved_refs,
         preserve_target_fields=args.preserve_target_fields,
         add_missing_tools=args.add_missing_tools,
+        decisions=decisions,
+        ignore_conflicts=args.ignore_conflicts,
+        interactive=args.interactive,
     )
 
 
@@ -633,15 +720,68 @@ def _cmd_workflow_import_batch(
     return 0
 
 
+def _cmd_rollback(args: argparse.Namespace, build_client: ClientBuilder) -> int:
+    """Handles ``aa-migrate rollback``."""
+    id_map = load_id_map(Path(args.state))
+    project = args.target_project or id_map.target_project
+    location = args.location or id_map.target_location or "global"
+    if not project:
+        raise ValueError("Provide --target-project or use a state file with "
+                         "target_project.")
+    to_delete = [
+        e["target"]
+        for e in id_map.applied
+        if e.get("operation") == "CREATE" and e.get("target")
+    ]
+    if not to_delete:
+        print("Nothing to roll back (no CREATEd resources in state file).")
+        return 0
+    if not args.yes:
+        print(f"Will delete {len(to_delete)} CREATEd resource(s) in {project}:")
+        for target in reversed(to_delete):
+            print(f"  - {target}")
+        try:
+            ans = input("Proceed with rollback? [y/N]: ")
+        except EOFError:
+            return 1
+        if ans.strip().lower() not in ("y", "yes"):
+            print("Aborted.", file=sys.stderr)
+            return 1
+
+    client = build_client(project, location, args.auth_mode, args.quota_project)
+    deleted = rollback_from_id_map(id_map, client)
+    if args.json:
+        print(json.dumps({"deleted": deleted}, indent=2))
+    else:
+        print(f"Rolled back {len(deleted)} resource(s):")
+        for target in deleted:
+            print(f"  [DELETE] {target}")
+    return 0
+
+
 def _cmd_convert_bpmn(args: argparse.Namespace) -> int:
     """Handles ``aa-migrate convert-bpmn``."""
+    input_paths = [Path(p) for p in args.inputs]
+    if args.init_tool_map:
+        template = generate_tool_map_template(input_paths,
+                                              Path(args.init_tool_map))
+        n_tasks = sum(1 for k in template if not k.startswith("_"))
+        print(f"Wrote tool map template ({n_tasks} task(s)) to "
+              f"{args.init_tool_map}")
+        if not args.out:
+            return 0
+
+    if not args.out:
+        raise ValueError("Provide --out <dir> or --init-tool-map <path>.")
+
     summary = convert_bpmn_batch(
-        input_paths=[Path(p) for p in args.inputs],
+        input_paths=input_paths,
         output_dir=Path(args.out),
         project_id=args.project,
         location=args.location,
         lang=args.lang,
         tool_map_path=Path(args.tool_map) if args.tool_map else None,
+        inline_subflows=args.inline_subflows,
     )
     if args.json:
         print(json.dumps(summary, indent=2))
@@ -651,12 +791,13 @@ def _cmd_convert_bpmn(args: argparse.Namespace) -> int:
         n_steps = summary["total_steps"]
         n_orphans = summary["total_orphans_pruned"]
         n_cycles = summary["total_cycles_broken"]
+        n_inlined = summary["total_subflows_inlined"]
         n_err = len(summary["batch_errors"])
         n_warn = len(summary["batch_warnings"])
         print(
             f"Converted {n_conv} BPMN file(s) ({n_valid} valid) -> {args.out}")
         print(f"  steps={n_steps}, orphans_pruned={n_orphans}, "
-              f"cycles_broken={n_cycles}")
+              f"cycles_broken={n_cycles}, subflows_inlined={n_inlined}")
         if n_err or n_warn:
             print(f"  batch errors={n_err}, warnings={n_warn}")
     return 1 if summary["valid_count"] < summary["converted_count"] else 0
@@ -833,6 +974,18 @@ def build_parser() -> argparse.ArgumentParser:
             help=("Add missing CES tools/toolsets into existing target CES "
                   "apps during import"),
         )
+        p.add_argument(
+            "--decisions-file",
+            default=None,
+            help=("JSON file mapping source resource names to per-resource "
+                  "conflict actions (overwrite/reuse/create-new/bind)"),
+        )
+        p.add_argument(
+            "--ignore-conflicts",
+            action="store_true",
+            help=("Auto-confirm writes and pick first candidate on ambiguous "
+                  "target matches"),
+        )
         p.add_argument("--json", action="store_true")
         _add_auth_args(p)
 
@@ -853,6 +1006,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--plan-file",
                        default=None,
                        help="Saved plan JSON whose fingerprint must match")
+    p_imp.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Interactively choose per-resource conflict actions")
     p_imp.add_argument("--publish-workflows", action="store_true")
     p_imp.add_argument("--dry-run", action="store_true")
     p_imp.add_argument("--yes", "-y", action="store_true")
@@ -868,10 +1025,26 @@ def build_parser() -> argparse.ArgumentParser:
     _add_source_filter_args(p_mig)
     p_mig.add_argument("--save-bundle", default=None)
     _add_target_apply_args(p_mig)
+    p_mig.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Interactively choose per-resource conflict actions")
     p_mig.add_argument("--publish-workflows", action="store_true")
     p_mig.add_argument("--dry-run", action="store_true")
     p_mig.add_argument("--yes", "-y", action="store_true")
     p_mig.add_argument("--state-out", default=None)
+
+    # rollback
+    p_rb = sub.add_parser(
+        "rollback",
+        help="Delete CREATEd target resources recorded in a state.json file",
+    )
+    p_rb.add_argument("--state", required=True, help="Path to saved state JSON")
+    p_rb.add_argument("--target-project", default=None)
+    p_rb.add_argument("--location", default=None)
+    p_rb.add_argument("--yes", "-y", action="store_true")
+    p_rb.add_argument("--json", action="store_true")
+    _add_auth_args(p_rb)
 
     # diff
     p_diff = sub.add_parser(
@@ -943,11 +1116,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Convert BPMN 2.0 XML workflow(s) to validated CA Workflow JSON",
     )
     p_bpmn.add_argument("inputs", nargs="+", help="XML file(s) or directories")
-    p_bpmn.add_argument("--out", required=True, help="Output directory")
+    p_bpmn.add_argument("--out", default=None, help="Output directory")
     p_bpmn.add_argument("--project", default="PROJECT_ID")
     p_bpmn.add_argument("--location", default="global")
-    p_bpmn.add_argument("--lang", choices=["en", "fr"], default="en")
+    p_bpmn.add_argument(
+        "--lang",
+        default="en",
+        help="Language code (e.g. en, fr, es, de) or 'both' for EN+FR",
+    )
     p_bpmn.add_argument("--tool-map", default=None)
+    p_bpmn.add_argument(
+        "--init-tool-map",
+        default=None,
+        help="Scan BPMN inputs and write a frequency-ranked tool_map.json",
+    )
+    p_bpmn.add_argument(
+        "--inline-subflows",
+        action="store_true",
+        help="Unfurl linked subflows inline into parent workflow steps",
+    )
     p_bpmn.add_argument("--json", action="store_true")
 
     return parser
@@ -975,6 +1162,8 @@ def main(
             return _cmd_migrate(args, client_builder)
         if args.command == "diff":
             return _cmd_diff(args, client_builder)
+        if args.command == "rollback":
+            return _cmd_rollback(args, client_builder)
         if args.command == "workflow":
             if args.workflow_command == "validate":
                 return _cmd_workflow_validate(args)

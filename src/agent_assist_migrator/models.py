@@ -123,6 +123,14 @@ class MappingConfig:
 
 
 @dataclass
+class ConflictDecision:
+    """Explicit per-resource conflict resolution directive."""
+
+    action: str  # overwrite | update | reuse | skip | create-new | bind
+    target: Optional[str] = None
+
+
+@dataclass
 class PlannedAction:
     """Single planned change in a target project/location."""
 
@@ -135,6 +143,7 @@ class PlannedAction:
     changed_fields: list[str] = field(default_factory=list)
     payload: Optional[dict[str, Any]] = None
     extra: dict[str, Any] = field(default_factory=dict)
+    candidates: list[str] = field(default_factory=list)
 
 
 @dataclass

@@ -172,3 +172,75 @@ def test_convert_bpmn_gateway_directly_after_start(tmp_path: Path) -> None:
     batch_summary = convert_bpmn_batch([xml_file], tmp_path / "out")
     assert batch_summary["converted_count"] == 1
     assert batch_summary["valid_count"] == 1
+
+
+def test_convert_bpmn_inline_subflows_lang_both_and_init_tool_map(
+    tmp_path: Path,) -> None:
+    sub_uuid = "1.sub-0001"
+    sub_xml = tmp_path / f"{sub_uuid}.xml"
+    sub_xml.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_Sub" name="Sub Checklist" processid="{sub_uuid}">
+    <bpmn:startEvent id="s0" />
+    <bpmn:task id="sub_step" name="Verify ID" type="info">
+      <bpmn:stepBodyEn><![CDATA[Verify photo ID.]]></bpmn:stepBodyEn>
+      <bpmn:stepBodyFr><![CDATA[Verifier piece d'identite.]]></bpmn:stepBodyFr>
+    </bpmn:task>
+    <bpmn:endEvent id="e0" />
+    <bpmn:sequenceFlow id="sf1" sourceRef="s0" targetRef="sub_step" />
+    <bpmn:sequenceFlow id="sf2" sourceRef="sub_step" targetRef="e0" />
+  </bpmn:process>
+</bpmn:definitions>
+""",
+        encoding="utf-8",
+    )
+    parent_xml = tmp_path / "parent.xml"
+    parent_xml.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_P" name="Order Flow" processid="1.parent-0001">
+    <bpmn:startEvent id="p_start" />
+    <bpmn:task id="task_init" name="Initialize BO variables" type="function" />
+    <bpmn:task id="task_link" name="Sub Verification" type="link" signalvalues="{_b64(sub_uuid)}" />
+    <bpmn:endEvent id="p_end" />
+    <bpmn:sequenceFlow id="pf1" sourceRef="p_start" targetRef="task_init" />
+    <bpmn:sequenceFlow id="pf2" sourceRef="task_init" targetRef="task_link" />
+    <bpmn:sequenceFlow id="pf3" sourceRef="task_link" targetRef="p_end" />
+  </bpmn:process>
+</bpmn:definitions>
+""",
+        encoding="utf-8",
+    )
+
+    tmap_out = tmp_path / "tool_map_init.json"
+    assert main(
+        ["convert-bpmn",
+         str(tmp_path), "--init-tool-map",
+         str(tmap_out)]) == 0
+    tmap_data = json.loads(tmap_out.read_text(encoding="utf-8"))
+    assert tmap_data["Initialize BO variables"]["action"] == "drop"
+    assert tmap_data["Sub Verification"]["_occurrences"] == 1
+
+    out_dir = tmp_path / "out_both"
+    assert (main([
+        "convert-bpmn",
+        str(parent_xml),
+        str(sub_xml),
+        "--out",
+        str(out_dir),
+        "--project",
+        "demo-proj",
+        "--lang",
+        "both",
+        "--inline-subflows",
+    ]) == 0)
+    assert main(["workflow", "validate", str(out_dir)]) == 0
+
+    en_wf = json.loads((out_dir / "order_flow_en.json").read_text("utf-8"))
+    fr_wf = json.loads((out_dir / "order_flow_fr.json").read_text("utf-8"))
+    assert all(s["type"] != "NESTED_WORKFLOW" for s in en_wf["steps"])
+    assert any(s["id"] == "task_link__sub_step" for s in en_wf["steps"])
+    fr_msg = fr_wf["steps"][0]["actions"][0]["humanAgentAction"][
+        "informationalResponseAction"]["messageSuggestionConfig"]["content"]
+    assert "Verifier" in fr_msg

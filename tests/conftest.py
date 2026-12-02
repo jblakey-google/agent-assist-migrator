@@ -75,6 +75,16 @@ class FakeCloudStore:
             return _FakeHttpResponse(self.resources[wf_name])
 
         parts = rel.split("/")
+        # projects/{p}/locations/{l}/companionAgentWorkflows/{wf}/versions
+        if (len(parts) == 7 and parts[4] == "companionAgentWorkflows" and
+                parts[6] == "versions" and method == "GET"):
+            wf_name = "/".join(parts[:6])
+            versions = [{
+                "name": f"{wf_name}/versions/1",
+                "live": True,
+            }] if wf_name in self.published_workflows else []
+            return _FakeHttpResponse(
+                {"companionAgentWorkflowVersions": versions})
         # projects/{p}/locations/{l}/{collection}
         if len(parts
               ) == 5 and parts[0] == "projects" and parts[2] == "locations":
@@ -142,6 +152,13 @@ class FakeCloudStore:
                 existing.update(copy.deepcopy(body))
             self.resources[rel] = existing
             return _FakeHttpResponse(copy.deepcopy(existing))
+
+        if method == "DELETE" and rel in self.resources:
+            self.resources.pop(rel, None)
+            prefix = f"{rel}/"
+            for child in [k for k in self.resources if k.startswith(prefix)]:
+                self.resources.pop(child, None)
+            return _FakeHttpResponse({})
 
         raise self._http_error(404, req.full_url, f"Not found: {rel}")
 
@@ -241,6 +258,8 @@ class FakeCloudStore:
                 "name": name,
                 "displayName": body.get("displayName", app_id),
             }
+            if body.get("appContent"):
+                app_obj["appContent"] = body["appContent"]
             self.resources[name] = app_obj
             return _FakeHttpResponse({
                 "name": "projects/x/locations/us/operations/op-imp",
@@ -249,6 +268,16 @@ class FakeCloudStore:
             })
         if method == "GET" and rel in self.resources:
             return _FakeHttpResponse(copy.deepcopy(self.resources[rel]))
+        if method == "DELETE" and rel in self.resources:
+            self.resources.pop(rel, None)
+            prefix = f"{rel}/"
+            for child in [k for k in self.resources if k.startswith(prefix)]:
+                self.resources.pop(child, None)
+            return _FakeHttpResponse({
+                "name": "projects/x/locations/us/operations/op-del",
+                "done": True,
+                "response": {},
+            })
         raise self._http_error(404, url, f"CES not found: {rel}")
 
     @staticmethod

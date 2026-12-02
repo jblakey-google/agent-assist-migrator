@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import copy
+import io
 import os
 import re
 from typing import Any, Optional
+import zipfile
 
 from agent_assist_migrator.models import (
     BundleWarning,
@@ -598,6 +601,58 @@ def detect_residual_references(
                 f"'{src_project}': {val!r}",
             ))
     return findings
+
+
+def rewrite_ces_app_content_zip(
+    app_content_b64: str,
+    src_project: str,
+    src_location: str,
+    dst_project: str,
+    dst_location: str,
+    id_map: Optional[dict[str, str]] = None,
+    mapping: Optional[MappingConfig] = None,
+) -> tuple[str, int]:
+    """Rewrites embedded references inside a base64 CES ``exportApp`` ZIP.
+
+    Returns:
+        Tuple ``(rewritten_b64, rewritten_file_count)``. Falls back to original
+        ``app_content_b64`` if content is empty or not a valid ZIP archive.
+    """
+    if not app_content_b64:
+        return app_content_b64, 0
+    try:
+        raw_bytes = base64.b64decode(app_content_b64, validate=True)
+    except (ValueError, UnicodeDecodeError):
+        return app_content_b64, 0
+    if not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+        return app_content_b64, 0
+
+    changed_files = 0
+    out_buf = io.BytesIO()
+    text_exts = (".json", ".yaml", ".yml", ".txt", ".md")
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zin, zipfile.ZipFile(
+            out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename.lower().endswith(text_exts):
+                try:
+                    original_text = data.decode("utf-8")
+                    rewritten_text = rewrite_reference_string(
+                        original_text,
+                        src_project=src_project,
+                        src_location=src_location,
+                        dst_project=dst_project,
+                        dst_location=dst_location,
+                        id_map=id_map,
+                        mapping=mapping,
+                    )
+                    if rewritten_text != original_text:
+                        changed_files += 1
+                    data = rewritten_text.encode("utf-8")
+                except UnicodeDecodeError:
+                    pass
+            zout.writestr(info, data)
+    return base64.b64encode(out_buf.getvalue()).decode("ascii"), changed_files
 
 
 def clear_unresolved_references(

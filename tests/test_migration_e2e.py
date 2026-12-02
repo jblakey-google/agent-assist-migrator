@@ -469,3 +469,181 @@ def test_preserve_target_fields_and_add_missing_ces_tools(
     assert updated_prof["languageCode"] == "es-ES"
     assert (updated_prof["notificationConfig"]["topic"] ==
             "projects/prod-proj/topics/prod-custom-topic")
+
+
+def test_ambiguous_match_decisions_and_create_new_display_suffix(
+    fake_store: FakeCloudStore,) -> None:
+    from agent_assist_migrator.models import ConflictDecision
+
+    # Seed two profiles with identical displayName in target
+    fake_store.resources[
+        "projects/prod-proj/locations/us/conversationProfiles/dup-1"] = {
+            "name":
+                "projects/prod-proj/locations/us/conversationProfiles/dup-1",
+            "displayName":
+                "voice-companion-en",
+        }
+    fake_store.resources[
+        "projects/prod-proj/locations/us/conversationProfiles/dup-2"] = {
+            "name":
+                "projects/prod-proj/locations/us/conversationProfiles/dup-2",
+            "displayName":
+                "voice-companion-en",
+        }
+    src = _make_client(fake_store, "dev-proj")
+    dst = _make_client(fake_store, "prod-proj")
+    bundle = export_bundle(src, profiles=["prof-en-1"])
+
+    plan_err = build_migration_plan(bundle, dst)
+    assert plan_err.has_errors()
+    assert any(w.code == "AMBIGUOUS_TARGET_MATCH" for w in plan_err.warnings)
+
+    # Resolving via ignore_conflicts=True succeeds without error
+    plan_ignored = build_migration_plan(bundle, dst, ignore_conflicts=True)
+    assert not plan_ignored.has_errors()
+
+    # Or bind explicitly via ConflictDecision
+    prof_src = bundle.profiles[0]["name"]
+    decisions = {
+        prof_src:
+            ConflictDecision(
+                action="bind",
+                target="projects/prod-proj/locations/us/"
+                "conversationProfiles/dup-2",
+            )
+    }
+    id_map = import_bundle(bundle, dst, decisions=decisions)
+    assert id_map.resources[prof_src].endswith("/dup-2")
+
+    # create-new on server-ID ConversationProfile suffixes duplicate displayName
+    id_map_copy = import_bundle(
+        bundle,
+        dst,
+        conflict_policy=ConflictPolicy.CREATE_NEW,
+    )
+    created_prof_name = id_map_copy.resources[prof_src]
+    assert (fake_store.resources[created_prof_name]["displayName"] ==
+            "voice-companion-en (copy 1)")
+
+
+def test_ces_zip_rewrite_and_kb_document_overwrite(
+    fake_store: FakeCloudStore,) -> None:
+    import base64
+    import io
+    import zipfile
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr(
+            "app.json",
+            json.dumps({
+                "webhook":
+                    "projects/dev-proj/locations/us/apps/ces-dev/tools/t1"
+            }),
+        )
+    src_app = "projects/dev-proj/locations/us/apps/ces-dev"
+    fake_store.ces_exports[src_app] = base64.b64encode(
+        zip_buf.getvalue()).decode("ascii")
+
+    src = _make_client(fake_store, "dev-proj")
+    dst = _make_client(fake_store, "prod-proj")
+    bundle = export_bundle(src, profiles=["prof-en-1"], include_ces_apps=True)
+    import_bundle(bundle, dst)
+
+    dst_app = fake_store.resources[
+        "projects/prod-proj/locations/us/apps/ces-dev"]
+    rewritten_bytes = base64.b64decode(dst_app["appContent"])
+    with zipfile.ZipFile(io.BytesIO(rewritten_bytes), "r") as zf:
+        inner = zf.read("app.json").decode("utf-8")
+    assert "projects/prod-proj/locations/us/apps/ces-dev/tools/t1" in inner
+
+    # Mutate KB document in source and confirm UPDATE overwrites target doc
+    doc_key = next(k for k in fake_store.resources
+                   if k.startswith("projects/dev-proj/") and "/documents/" in k)
+    fake_store.resources[doc_key]["contentUri"] = "gs://dev-proj-kb/faq-v2.pdf"
+    bundle2 = export_bundle(src, profiles=["prof-en-1"])
+    id_map2 = import_bundle(bundle2, dst)
+    assert any(e["type"] == "document" and e["operation"] == "UPDATE"
+               for e in id_map2.applied)
+
+
+def test_unpublished_skipped_child_and_cli_rollback(
+    fake_store: FakeCloudStore,
+    tmp_path: Path,
+) -> None:
+    fake_store.workflows_allowlisted_projects.add("prod-proj")
+    child_name = ("projects/dev-proj/locations/us/companionAgentWorkflows/"
+                  "wf-child-sub")
+    parent_name = ("projects/dev-proj/locations/us/companionAgentWorkflows/"
+                   "wf-parent-main")
+    fake_store.resources[child_name] = {
+        "name": child_name,
+        "displayName": "Child Flow",
+        "rootStepId": "end",
+        "steps": [{
+            "id": "end",
+            "type": "END_WORKFLOW"
+        }],
+    }
+    fake_store.resources[parent_name] = {
+        "name":
+            parent_name,
+        "displayName":
+            "Parent Flow",
+        "rootStepId":
+            "c",
+        "steps": [
+            {
+                "id": "c",
+                "type": "NESTED_WORKFLOW",
+                "nestedWorkflow": {
+                    "companionAgentWorkflow": child_name
+                },
+                "transitions": [{
+                    "targetStepId": "end"
+                }],
+            },
+            {
+                "id": "end",
+                "type": "END_WORKFLOW"
+            },
+        ],
+    }
+
+    src = _make_client(fake_store, "dev-proj")
+    dst = _make_client(fake_store, "prod-proj")
+    bundle = export_bundle(src, workflows=["wf-parent-main"])
+
+    # Run 1: create child + parent only as draft (no publish)
+    import_bundle(bundle, dst, publish_workflows=False)
+    dst_child = ("projects/prod-proj/locations/us/companionAgentWorkflows/"
+                 "wf-child-sub")
+    assert dst_child not in fake_store.published_workflows
+
+    # Run 2: child has zero drift (SKIP), yet --publish-workflows must still
+    # publish child before parent!
+    state_path = tmp_path / "state.json"
+    import_bundle(bundle, dst, publish_workflows=True, state_out=state_path)
+    assert dst_child in fake_store.published_workflows
+    assert state_path.exists()
+
+    # Rollback deletes all CREATEd resources recorded in a fresh import state
+    bundle_single = export_bundle(src, tools=["tool-billing"])
+    rb_state = tmp_path / "rb_state.json"
+    import_bundle(bundle_single, dst, state_out=rb_state)
+    dst_tool = "projects/prod-proj/locations/us/tools/tool-billing"
+    assert dst_tool in fake_store.resources
+
+    def builder(
+        project_id: str,
+        location: str,
+        auth_mode: str = "auto",
+        quota_project: str | None = None,
+    ) -> DialogflowRestClient:
+        del auth_mode, quota_project
+        return _make_client(fake_store, project_id, location)
+
+    assert main(
+        ["rollback", "--state", str(rb_state), "--yes"],
+        client_builder=builder) == 0
+    assert dst_tool not in fake_store.resources

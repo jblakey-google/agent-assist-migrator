@@ -1,8 +1,8 @@
 # `agent-assist-migrator` (`aa-migrate`)
 
-> **Experimental**: Utility scripts and CLI to facilitate exporting, diffing, planning, and migrating **Dialogflow Conversation Profiles**, **Companion Agents**, **Companion Agent Workflows**, **Generators**, **Tools**, and **Knowledge Bases** across GCP projects and regions.
+An open-source, IaC-style CLI for exporting, validating, diffing, planning, and promoting **Google Cloud Agent Assist** configurations (**Conversation Profiles**, **Companion Agents**, **Companion Agent Workflows**, **Generators**, **Tools**, **CES Apps**, and **Knowledge Bases**) across GCP projects and regions.
 
-Built to bridge environments (e.g. `dev -> staging -> prod`) with topological dependency ordering, automatic ID/project/location rewriting, redacted-secret preflight checks, and idempotent updates.
+Built as a deterministic, zero-dependency Python CLI running directly under the caller's GCP credentials (`dev → staging → prod`) until native Cloud Console cross-project promotion ships. See [AGENTS.md](AGENTS.md) if driving `aa-migrate` with an AI coding agent.
 
 ---
 
@@ -25,12 +25,18 @@ Built to bridge environments (e.g. `dev -> staging -> prod`) with topological de
 Requires **Python 3.11+** and **Google Cloud SDK (`gcloud`)** (or `GOOGLE_OAUTH_ACCESS_TOKEN`). Zero third-party runtime dependencies.
 
 ```bash
-# Run directly with uv
-uv run aa-migrate --help
+# Run directly without cloning
+uvx --from git+https://github.com/jblakey-google/agent-assist-migrator aa-migrate --help
 
-# Or install editable into a local environment
+# Or install globally with uv
+uv tool install git+https://github.com/jblakey-google/agent-assist-migrator
+
+# Local checkout development
 uv sync
+uv run aa-migrate --help
 ```
+
+**Permissions**: Caller credentials require read access on the source project (`roles/dialogflow.reader`, `roles/ces.viewer` if exporting CES apps) and write access on the destination project (`roles/dialogflow.admin`, `roles/ces.admin`, and read/write on target Pub/Sub topics).
 
 ---
 
@@ -154,12 +160,25 @@ aa-migrate migrate \
   --dry-run
 ```
 
-#### Additional Promotion & Workflow Commands
+#### Conflict Resolution, Recovery & Workflow Commands
 
 - **Standalone selection & workflow views**: pass `--workflow`, `--companion-agent`, `--generator`, or `--tool` with `--workflow-version DRAFT|LIVE` on `export` / `migrate`.
-- **Plan drift guard & collision naming**: save a plan via `aa-migrate plan ... --out plan.json` and enforce exact target parity with `aa-migrate import ... --plan-file plan.json`. Using `--on-conflict create-new` allocates `{id}-copy1`, `{id}-copy2`, ... on ID-preserving resources.
+- **Conflict policies & per-resource decisions**: default `--on-conflict update` overwrites matched resources in an IaC workflow (`--on-conflict skip` reuses existing targets; `--on-conflict create-new` allocates `{id}-copyN` or suffixed `displayName`s). Use `--interactive` or `--decisions-file decisions.json` (`overwrite`, `reuse`, `create-new`, `bind`) to resolve conflicts per resource, or `--ignore-conflicts` to auto-confirm and resolve ambiguous name matches.
+- **Drift guard & crash-safe rollback**: save a plan via `aa-migrate plan ... --out plan.json` and enforce bundle + target parity with `aa-migrate import ... --plan-file plan.json`. State is flushed incrementally to `--state-out state.json`, allowing clean teardown of newly created resources via `aa-migrate rollback --state state.json`.
 - **Structured Workflow JSON Schema, Validation & Batch Import**: see [docs/workflow-schema.md](docs/workflow-schema.md), validate JSON files via `aa-migrate workflow validate ./workflows/`, and batch-import with optional agent attachment via `aa-migrate workflow import-batch ./workflows/ --project my-staging-project --publish --companion-agent my-ca --yes`.
-- **BPMN 2.0 XML Conversion**: deterministically convert legacy BPMN `.xml` flows into validated CA workflow JSON via `aa-migrate convert-bpmn ./bpmn/ --out ./workflows/ --project my-staging-project [--tool-map tool_map.json]`.
+- **BPMN 2.0 XML Conversion (`--inline-subflows` & BYO-LLM)**:
+  - Discover recurring function tasks first: `aa-migrate convert-bpmn ./bpmn/ --init-tool-map tool_map.json`
+  - Convert & unfurl subflows inline for Day-1 deployment (no runtime `NESTED_WORKFLOW` dependency): `aa-migrate convert-bpmn ./bpmn/ --out ./workflows/ --project my-staging-project --lang en --tool-map tool_map.json --inline-subflows` *(pass `--lang both` for EN+FR variants or any ISO language code)*.
+  - Bring Your Own LLM: follow [AGENTS.md](AGENTS.md) to optionally refine unmapped `MANUAL_ACTION` steps and slide prose using any AI coding assistant before `workflow validate` + `workflow import-batch`.
+
+---
+
+## Known Limitations
+
+- **Non-atomic across stores**: Dialogflow `ConversationProfile`, Agent Assist resources (`CompanionAgent`/`Workflow`/`Generator`/`Tool`), and CX Agent Studio (`CES`) live in separate storage systems; client-side writes execute sequentially in dependency order (`rollback --state` recovers partial `CREATE`s).
+- **Private GCS objects & IAM**: Knowledge Base `Document` definitions are synced and overwritten on update, while cross-project `gs://` object copies and service-agent bucket permissions remain the caller's responsibility.
+- **Gated `v2beta1` workflow visibility**: Some environments hide `companionAgentWorkflows` (`404 UNIMPLEMENTED`) or strip `NESTED_WORKFLOW` fields without allowlisting (`--inline-subflows` avoids runtime nesting on Day 1).
+- **Versioning**: Versioned workflows are only published when `--publish-workflows` / `--publish` is passed explicitly.
 
 ---
 

@@ -483,6 +483,15 @@ class DialogflowRestClient:
             body={"mark_live": mark_live},
         )
 
+    def list_workflow_versions(self, name_or_id: str) -> list[dict[str, Any]]:
+        """Lists published versions of a CompanionAgentWorkflow."""
+        wf_id = name_or_id.split("/")[-1]
+        return self._list_paginated(
+            f"/v2beta1/{self.parent}/companionAgentWorkflows/{wf_id}/versions",
+            ("companionAgentWorkflowVersions",
+             "companion_agent_workflow_versions"),
+        )
+
     def delete_workflow(self,
                         name_or_id: str,
                         force: bool = True) -> dict[str, Any]:
@@ -686,6 +695,16 @@ class DialogflowRestClient:
             "POST",
             f"/v2beta1/{self.parent}/knowledgeBases/{kb_id}/documents",
             body=payload,
+        )
+
+    def delete_document(self, kb_name_or_id: str,
+                        doc_name_or_id: str) -> dict[str, Any]:
+        """Deletes a Document inside a KnowledgeBase."""
+        kb_id = kb_name_or_id.split("/")[-1]
+        doc_id = doc_name_or_id.split("/")[-1]
+        return self.request(
+            "DELETE",
+            f"/v2beta1/{self.parent}/knowledgeBases/{kb_id}/documents/{doc_id}",
         )
 
     # ------------------------------------------------------------------

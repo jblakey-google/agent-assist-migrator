@@ -11,6 +11,7 @@ from agent_assist_migrator.models import (
     BundleManifest,
     BundleWarning,
     ConfigBundle,
+    ConflictDecision,
     ExternalReference,
     IdMap,
     KnowledgeBaseEntry,
@@ -286,3 +287,36 @@ def save_id_map(id_map: IdMap, output_path: Path) -> Path:
     """Writes an ``IdMap`` execution report to JSON."""
     _write_json(output_path, asdict(id_map))
     return output_path
+
+
+def load_id_map(state_path: Path) -> IdMap:
+    """Loads a saved ``IdMap`` state file from disk."""
+    data = _read_json(state_path)
+    return IdMap(
+        source_project=data.get("source_project", ""),
+        source_location=data.get("source_location", "global"),
+        target_project=data.get("target_project", ""),
+        target_location=data.get("target_location", "global"),
+        resources=dict(data.get("resources", {})),
+        applied=list(data.get("applied", [])),
+        warnings=list(data.get("warnings", [])),
+    )
+
+
+def load_decisions_file(decisions_path: Path) -> dict[str, ConflictDecision]:
+    """Loads per-resource conflict decisions from a JSON file."""
+    raw = _read_json(decisions_path)
+    if not isinstance(raw, dict):
+        raise ValueError("Decisions file must contain a JSON object.")
+    decisions: dict[str, ConflictDecision] = {}
+    for src_name, val in raw.items():
+        if src_name.startswith("_"):
+            continue
+        if isinstance(val, str):
+            decisions[src_name] = ConflictDecision(action=val)
+        elif isinstance(val, dict) and isinstance(val.get("action"), str):
+            decisions[src_name] = ConflictDecision(
+                action=val["action"],
+                target=val.get("target"),
+            )
+    return decisions

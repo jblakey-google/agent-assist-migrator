@@ -606,26 +606,89 @@ def test_live_existing_profile_clone_and_teardown(tmp_path: Path) -> None:
 @pytest.mark.integration
 @pytest.mark.skipif(not DST_PROJECT, reason=_SKIP_REASON)
 def test_live_bpmn_convert_validate_and_batch_import(tmp_path: Path) -> None:
-    """Converts synthetic BPMN XML, validates JSON, batch-imports, & cleans up."""
+    """Converts synthetic BPMN (with SYSTEM_ACTION + inline subflow) & imports."""
     run_id = f"aa-bpmn-{uuid.uuid4().hex[:8]}"
     dst_client = DialogflowRestClient(
         DST_PROJECT,
         LOCATION,
         auth_mode=AUTH_MODE  # type: ignore[arg-type]
     )
+    dst_ces_client = dst_client.for_scope(DST_PROJECT, CES_LOCATION)
     xml_dir = tmp_path / "bpmn_in"
     json_dir = tmp_path / "wf_json"
     xml_dir.mkdir()
-    xml_file = xml_dir / f"{run_id}.xml"
-    xml_file.write_text(
-        f"""<?xml version="1.0" encoding="UTF-8"?>
+
+    created: list[tuple[str, str]] = []
+    try:
+        # Provision synthetic CES app + tool in target for live SYSTEM_ACTION
+        app_res = dst_ces_client.create_ces_app(
+            {"displayName": f"{run_id}-ces-app"},
+            app_id=f"{run_id}-app",
+        )
+        ces_app = app_res["name"]
+        created.append(("ces_app", ces_app))
+
+        tool_res = dst_ces_client.create_ces_tool(
+            ces_app,
+            {
+                "displayName": "lookup_order",
+                "clientFunction": {
+                    "name": "lookup_order",
+                    "description": "Synthetic order lookup tool.",
+                },
+            },
+            tool_id=f"{run_id}-ces-tool",
+        )
+        ces_tool = tool_res["name"]
+
+        tool_map_path = tmp_path / "tool_map.json"
+        tool_map_path.write_text(
+            json.dumps({
+                "Lookup Order": {
+                    "ces_tool":
+                        ces_tool,
+                    "display_details":
+                        "Run backend order lookup using customer ID.",
+                    "output_variables": [{
+                        "name": "order_status",
+                        "type": "stringType",
+                        "description": "Order lookup result.",
+                    }],
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        sub_uuid = "1.sub-live-0001"
+        sub_file = xml_dir / f"{sub_uuid}.xml"
+        sub_file.write_text(
+            f"""<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
-  <bpmn:process id="Process_Live" name="{run_id}-flow">
+  <bpmn:process id="Process_Sub" name="{run_id}-sub" processid="{sub_uuid}">
+    <bpmn:startEvent id="s_start" />
+    <bpmn:task id="s_verify" name="Confirm Account" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Confirm caller account number.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:endEvent id="s_end" />
+    <bpmn:sequenceFlow id="sf1" sourceRef="s_start" targetRef="s_verify" />
+    <bpmn:sequenceFlow id="sf2" sourceRef="s_verify" targetRef="s_end" />
+  </bpmn:process>
+</bpmn:definitions>
+""",
+            encoding="utf-8",
+        )
+
+        xml_file = xml_dir / f"{run_id}.xml"
+        b64_sub = (__import__("base64").b64encode(
+            sub_uuid.encode("utf-8")).decode())
+        xml_file.write_text(
+            f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_Live" name="{run_id}-flow" processid="1.main-live">
     <bpmn:serachDescriptionEn><![CDATA[Synthetic live BPMN roundtrip check.]]></bpmn:serachDescriptionEn>
     <bpmn:startEvent id="StartEvent_1" />
-    <bpmn:task id="task_greet" name="Greet Caller" type="info">
-      <bpmn:stepBodyEn><![CDATA[<p>Welcome the caller.</p>]]></bpmn:stepBodyEn>
-    </bpmn:task>
+    <bpmn:task id="task_sub" name="Verify Subflow" type="link" signalvalues="{b64_sub}" />
+    <bpmn:task id="task_lookup" name="Lookup Order" type="function" />
     <bpmn:task id="task_choice" name="Choose Reason" type="multi">
       <bpmn:stepQuestionEn><![CDATA[<p>Ask why they called.</p>]]></bpmn:stepQuestionEn>
       <bpmn:stepSignalsEn><![CDATA[<p id='billing'>Billing</p><p id='support'>Support</p>]]></bpmn:stepSignalsEn>
@@ -636,33 +699,36 @@ def test_live_bpmn_convert_validate_and_batch_import(tmp_path: Path) -> None:
     </bpmn:task>
     <bpmn:task id="task_sup" name="Check Ticket" type="manual" />
     <bpmn:endEvent id="EndEvent_1" />
-    <bpmn:sequenceFlow id="f1" sourceRef="StartEvent_1" targetRef="task_greet" />
-    <bpmn:sequenceFlow id="f2" sourceRef="task_greet" targetRef="task_choice" />
-    <bpmn:sequenceFlow id="f3" sourceRef="task_choice" targetRef="gw1" />
-    <bpmn:sequenceFlow id="f4" sourceRef="gw1" targetRef="task_bill" condition="tw.local.answer%3D%3D%22billing%22" />
-    <bpmn:sequenceFlow id="f5" sourceRef="gw1" targetRef="task_sup" condition="DEFAULT" />
-    <bpmn:sequenceFlow id="f6" sourceRef="task_bill" targetRef="EndEvent_1" />
-    <bpmn:sequenceFlow id="f7" sourceRef="task_sup" targetRef="EndEvent_1" />
+    <bpmn:sequenceFlow id="f1" sourceRef="StartEvent_1" targetRef="task_sub" />
+    <bpmn:sequenceFlow id="f2" sourceRef="task_sub" targetRef="task_lookup" />
+    <bpmn:sequenceFlow id="f3" sourceRef="task_lookup" targetRef="task_choice" />
+    <bpmn:sequenceFlow id="f4" sourceRef="task_choice" targetRef="gw1" />
+    <bpmn:sequenceFlow id="f5" sourceRef="gw1" targetRef="task_bill" condition="tw.local.answer%3D%3D%22billing%22" />
+    <bpmn:sequenceFlow id="f6" sourceRef="gw1" targetRef="task_sup" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="f7" sourceRef="task_bill" targetRef="EndEvent_1" />
+    <bpmn:sequenceFlow id="f8" sourceRef="task_sup" targetRef="EndEvent_1" />
   </bpmn:process>
 </bpmn:definitions>
 """,
-        encoding="utf-8",
-    )
+            encoding="utf-8",
+        )
 
-    assert main([
-        "convert-bpmn",
-        str(xml_dir),
-        "--out",
-        str(json_dir),
-        "--project",
-        DST_PROJECT,
-        "--location",
-        LOCATION,
-    ]) == 0
-    assert main(["workflow", "validate", str(json_dir)]) == 0
+        assert (main([
+            "convert-bpmn",
+            str(xml_file),
+            str(sub_file),
+            "--out",
+            str(json_dir),
+            "--project",
+            DST_PROJECT,
+            "--location",
+            LOCATION,
+            "--tool-map",
+            str(tool_map_path),
+            "--inline-subflows",
+        ]) == 0)
+        assert main(["workflow", "validate", str(json_dir)]) == 0
 
-    created: list[tuple[str, str]] = []
-    try:
         rc = main([
             "workflow",
             "import-batch",
@@ -677,13 +743,18 @@ def test_live_bpmn_convert_validate_and_batch_import(tmp_path: Path) -> None:
             AUTH_MODE,
         ])
         assert rc == 0
-        # Fetch exact created resource name from target list
+        # Fetch exact created resource name from target list (skip unused child)
+        wf_created = 0
         for wf in dst_client.list_workflows():
-            if wf.get("displayName") == f"{run_id}-flow":
+            if wf.get("displayName") in (f"{run_id}-flow", f"{run_id}-sub"):
                 created.append(("workflow", wf["name"]))
+            if wf.get("displayName") == f"{run_id}-flow":
+                wf_created += 1
                 fetched = dst_client.get_workflow(wf["name"])
-                assert fetched.get("steps")
-        assert len(created) == 1
+                steps = fetched.get("steps", [])
+                assert any(s.get("type") == "SYSTEM_ACTION" for s in steps)
+                assert any(s.get("id") == "task_sub__s_verify" for s in steps)
+        assert wf_created == 1
     finally:
         errs = _teardown_resources(dst_client, created)
         if errs:
