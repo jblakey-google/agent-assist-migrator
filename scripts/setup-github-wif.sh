@@ -189,7 +189,9 @@ WIF_MEMBER="principalSet://iam.googleapis.com/projects/${DST_PROJECT_NUM}/locati
 run_cmd gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
   --project="${DST_PROJECT}" \
   --role="roles/iam.workloadIdentityUser" \
-  --member="${WIF_MEMBER}"
+  --member="${WIF_MEMBER}" \
+  --condition=None \
+  --quiet
 
 # 5. Grant required roles on both sandbox projects
 PROJECTS=("${DST_PROJECT}")
@@ -205,7 +207,9 @@ for proj in "${PROJECTS[@]}"; do
     roles/serviceusage.serviceUsageConsumer; do
     run_cmd gcloud projects add-iam-policy-binding "${proj}" \
       --member="serviceAccount:${SA_EMAIL}" \
-      --role="${role}"
+      --role="${role}" \
+      --condition=None \
+      --quiet
   done
 done
 
