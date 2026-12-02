@@ -174,5 +174,5 @@ class IdMap:
     target_project: str
     target_location: str
     resources: dict[str, str] = field(default_factory=dict)
-    applied: list[dict[str, str]] = field(default_factory=list)
+    applied: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[dict[str, str]] = field(default_factory=list)

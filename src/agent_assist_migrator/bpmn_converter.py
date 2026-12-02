@@ -188,10 +188,12 @@ def _parse_condition(
         return False, None
 
     # Attempt structured tw.local equality clause translation (up to 3 OR/AND).
-    if "match(" not in decoded and "&&" not in decoded:
-        parts = [
-            p.strip() for p in re.split(r"\s*\|\|\s*", decoded) if p.strip()
-        ]
+    has_or = "||" in decoded
+    has_and = "&&" in decoded
+    if "match(" not in decoded and not (has_or and has_and):
+        joiner = " AND " if has_and else " OR "
+        split_pat = r"\s*&&\s*" if has_and else r"\s*\|\|\s*"
+        parts = [p.strip() for p in re.split(split_pat, decoded) if p.strip()]
         clauses: list[str] = []
         valid_eq = bool(parts) and len(parts) <= 3
         for part in parts:
@@ -206,7 +208,7 @@ def _parse_condition(
             safe_val = val.replace("'", "\\'")
             clauses.append(f"{target_var} {ca_op} '{safe_val}'")
         if valid_eq and clauses:
-            return False, {"variableCondition": " OR ".join(clauses)}
+            return False, {"variableCondition": joiner.join(clauses)}
 
     # Complex JS condition (e.g. regex match) -> human-readable NL condition.
     matches = _JS_MATCH_RE.findall(decoded)
@@ -737,16 +739,24 @@ def convert_bpmn_file(
                         for c in conds
                         if "variableCondition" in c
                     ]
-                    if len(vc_list) == len(conds) and len(vc_list) <= 3 and all(
-                            any(op in v
-                                for op in ("=", "<", ">"))
-                            for v in vc_list):
+                    total_clauses = sum(
+                        len(re.split(r"\s+(?:AND|OR)\s+", v)) for v in vc_list)
+                    if (len(vc_list) == len(conds) and total_clauses <= 3 and
+                            all(
+                                any(op in v
+                                    for op in ("=", "<", ">"))
+                                for v in vc_list)):
                         merged = {"variableCondition": " OR ".join(vc_list)}
                     else:
-                        nl_parts = [
-                            c.get("variableCondition") or _clean_nl_label(en)
-                            for c, (_, _, en) in zip(conds, edge_list)
-                        ]
+                        nl_parts: list[str] = []
+                        for c, (_, _, en) in zip(conds, edge_list):
+                            raw_vc = c.get("variableCondition", "")
+                            if raw_vc and not any(
+                                    op in raw_vc
+                                    for op in ("=", "<", ">", "!")):
+                                nl_parts.append(raw_vc)
+                            else:
+                                nl_parts.append(_clean_nl_label(en))
                         joined = " or ".join(p for p in nl_parts if p)
                         merged = {
                             "variableCondition": (joined or

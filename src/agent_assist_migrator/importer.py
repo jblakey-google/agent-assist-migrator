@@ -18,8 +18,8 @@ from agent_assist_migrator.models import (
     ResourceType,
 )
 from agent_assist_migrator.planner import (
-    find_missing_ces_children,
     ordered_items_for_type,
+    plan_ces_child_sync,
     resolve_effective_policy,
     TargetInventory,
 )
@@ -35,6 +35,7 @@ from agent_assist_migrator.rewriter import (
     resolve_non_colliding_id,
     rewrite_ces_app_content_zip,
     rewrite_resource_payload,
+    strip_read_only_fields,
     strip_unsupported_profile_features,
 )
 
@@ -183,6 +184,7 @@ def _sync_knowledge_base_documents(
             )
             if (conflict_policy == ConflictPolicy.UPDATE and
                     diff_dicts(desired_norm, existing_norm) and existing_name):
+                prev_snapshot = strip_read_only_fields(existing)
                 client.delete_document(target_kb_name, existing_name)
                 created_doc = client.create_document(target_kb_name,
                                                      doc_payload)
@@ -195,6 +197,7 @@ def _sync_knowledge_base_documents(
                     "source": src_doc_name,
                     "target": target_doc_name,
                     "display_name": doc_display,
+                    "previous_payload": prev_snapshot,
                 })
                 _flush_state(id_map, state_out)
                 continue
@@ -222,7 +225,7 @@ def _sync_knowledge_base_documents(
         _flush_state(id_map, state_out)
 
 
-def _sync_ces_missing_children(
+def _sync_ces_children(
     client: DialogflowRestClient,
     source_app: dict[str, Any],
     target_app_name: str,
@@ -230,68 +233,94 @@ def _sync_ces_missing_children(
     src_location: str,
     mapping: MappingConfig,
     id_map: IdMap,
+    *,
+    add_missing_tools: bool,
+    conflict_policy: ConflictPolicy,
+    state_out: Optional[Path] = None,
 ) -> bool:
-    """Adds missing CES tools/toolsets into an existing target CES app."""
-    missing_tools, missing_toolsets = find_missing_ces_children(
-        source_app, target_app_name, client)
-    if not missing_tools and not missing_toolsets:
+    """Creates missing CES tools/toolsets and PATCHes drifted ones."""
+    diff = plan_ces_child_sync(
+        source_app,
+        target_app_name,
+        client,
+        src_project=src_project,
+        src_location=src_location,
+        id_map=id_map.resources,
+        mapping=mapping,
+    )
+    missing_tools = diff.missing_tools if add_missing_tools else []
+    missing_toolsets = diff.missing_toolsets if add_missing_tools else []
+    update_tools = (diff.update_tools
+                    if conflict_policy == ConflictPolicy.UPDATE else [])
+    update_toolsets = (diff.update_toolsets
+                       if conflict_policy == ConflictPolicy.UPDATE else [])
+    if not (missing_tools or missing_toolsets or update_tools or
+            update_toolsets):
         return False
 
     loc = get_resource_location(target_app_name) or client.location
     ces_client = (client if loc == client.location else client.for_scope(
         client.project_id, loc))
-    for tool in missing_tools:
-        t_id = get_resource_id(tool) or None
-        t_payload = rewrite_resource_payload(
-            tool,
-            src_project=src_project,
-            src_location=src_location,
-            dst_project=client.project_id,
-            dst_location=loc,
-            id_map=id_map.resources,
-            mapping=mapping,
-            strip_readonly=True,
-        )
-        created = ces_client.create_ces_tool(target_app_name,
-                                             t_payload,
-                                             tool_id=t_id)
-        src_t = tool.get("name", "")
-        tgt_t = created.get("name", "")
-        if src_t and tgt_t:
-            id_map.resources[src_t] = tgt_t
-        id_map.applied.append({
-            "type": "ces_tool",
-            "operation": "CREATE",
-            "source": src_t,
-            "target": tgt_t,
-            "display_name": get_display_name(tool),
-        })
-    for ts in missing_toolsets:
-        ts_id = get_resource_id(ts) or None
-        ts_payload = rewrite_resource_payload(
-            ts,
-            src_project=src_project,
-            src_location=src_location,
-            dst_project=client.project_id,
-            dst_location=loc,
-            id_map=id_map.resources,
-            mapping=mapping,
-            strip_readonly=True,
-        )
-        created = ces_client.create_ces_toolset(target_app_name,
-                                                ts_payload,
-                                                toolset_id=ts_id)
-        src_ts = ts.get("name", "")
-        tgt_ts = created.get("name", "")
-        if src_ts and tgt_ts:
-            id_map.resources[src_ts] = tgt_ts
-        id_map.applied.append({
-            "type": "ces_toolset",
-            "operation": "CREATE",
-            "source": src_ts,
-            "target": tgt_ts,
-            "display_name": get_display_name(ts),
-        })
+
+    for kind, items, create_fn in [
+        ("ces_tool", missing_tools, lambda p, cid: ces_client.create_ces_tool(
+            target_app_name, p, tool_id=cid)),
+        ("ces_toolset", missing_toolsets, lambda p, cid: ces_client.
+         create_ces_toolset(target_app_name, p, toolset_id=cid)),
+    ]:
+        for child in items:
+            cid = get_resource_id(child) or None
+            c_payload = rewrite_resource_payload(
+                child,
+                src_project=src_project,
+                src_location=src_location,
+                dst_project=client.project_id,
+                dst_location=loc,
+                id_map=id_map.resources,
+                mapping=mapping,
+                strip_readonly=True,
+            )
+            created = create_fn(c_payload, cid)
+            src_c = child.get("name", "")
+            tgt_c = created.get("name", "")
+            if src_c and tgt_c:
+                id_map.resources[src_c] = tgt_c
+            id_map.applied.append({
+                "type": kind,
+                "operation": "CREATE",
+                "source": src_c,
+                "target": tgt_c,
+                "display_name": get_display_name(child),
+            })
+            _flush_state(id_map, state_out)
+
+    for kind, triples, patch_fn in [
+        ("ces_tool", update_tools, ces_client.patch_ces_tool),
+        ("ces_toolset", update_toolsets, ces_client.patch_ces_toolset),
+    ]:
+        for src_child, existing_child, desired_payload in triples:
+            tgt_name = existing_child.get("name", "")
+            if not tgt_name:
+                continue
+            prev_snapshot = strip_read_only_fields(existing_child)
+            updated = patch_fn(
+                tgt_name,
+                desired_payload,
+                update_mask=compute_update_mask(desired_payload),
+            )
+            final_name = updated.get("name", tgt_name)
+            src_c = src_child.get("name", "")
+            if src_c and final_name:
+                id_map.resources[src_c] = final_name
+            id_map.applied.append({
+                "type": kind,
+                "operation": "UPDATE",
+                "source": src_c,
+                "target": final_name,
+                "display_name": get_display_name(src_child),
+                "previous_payload": prev_snapshot,
+            })
+            _flush_state(id_map, state_out)
     return True
 
 
@@ -477,17 +506,18 @@ def import_bundle(
                     continue
 
                 if rtype == ResourceType.CES_APP:
-                    ces_updated = False
-                    if add_missing_tools:
-                        ces_updated = _sync_ces_missing_children(
-                            target_client,
-                            item,
-                            target_name,
-                            src_project,
-                            src_location,
-                            mapping,
-                            id_map,
-                        )
+                    ces_updated = _sync_ces_children(
+                        target_client,
+                        item,
+                        target_name,
+                        src_project,
+                        src_location,
+                        mapping,
+                        id_map,
+                        add_missing_tools=add_missing_tools,
+                        conflict_policy=eff_policy,
+                        state_out=state_out,
+                    )
                     id_map.applied.append({
                         "type": rtype.value,
                         "operation": "UPDATE" if ces_updated else "SKIP",
@@ -537,6 +567,8 @@ def import_bundle(
                     _flush_state(id_map, state_out)
                 else:
                     try:
+                        prev_snapshot = strip_read_only_fields(
+                            existing_for_diff)
                         updated = _patch_resource(target_client, rtype,
                                                   target_name, payload)
                         target_name = updated.get("name", target_name)
@@ -548,6 +580,7 @@ def import_bundle(
                             "source": src_name,
                             "target": target_name,
                             "display_name": display,
+                            "previous_payload": prev_snapshot,
                         })
                         if (rtype == ResourceType.COMPANION_AGENT_WORKFLOW and
                                 publish_workflows and target_name):
@@ -654,46 +687,122 @@ def import_bundle(
     return id_map
 
 
-def rollback_from_id_map(
-    id_map: IdMap,
+def _scoped_ces_client(
     target_client: DialogflowRestClient,
-) -> list[str]:
-    """Deletes ``CREATE``d resources recorded in ``id_map`` in reverse order."""
-    deleted: list[str] = []
-    for entry in reversed(id_map.applied):
-        if entry.get("operation") != "CREATE":
-            continue
-        rtype_val = entry.get("type", "")
-        target = entry.get("target", "")
-        if not target:
-            continue
+    resource_name: str,
+) -> DialogflowRestClient:
+    """Returns a client scoped to the CES resource's region."""
+    loc = get_resource_location(resource_name) or target_client.location
+    if loc == target_client.location:
+        return target_client
+    return target_client.for_scope(target_client.project_id, loc)
+
+
+def _delete_created_entry(
+    rtype_val: str,
+    target: str,
+    target_client: DialogflowRestClient,
+) -> bool:
+    """Deletes one CREATEd resource recorded in an ``IdMap`` entry."""
+    if rtype_val == ResourceType.CONVERSATION_PROFILE.value:
+        target_client.delete_conversation_profile(target)
+    elif rtype_val == ResourceType.COMPANION_AGENT.value:
+        target_client.delete_companion_agent(target)
+    elif rtype_val == ResourceType.GENERATOR.value:
+        target_client.delete_generator(target)
+    elif rtype_val == ResourceType.COMPANION_AGENT_WORKFLOW.value:
+        target_client.delete_workflow(target, force=True)
+    elif rtype_val == ResourceType.CES_APP.value:
+        _scoped_ces_client(target_client, target).delete_ces_app(target)
+    elif rtype_val == "ces_tool":
+        _scoped_ces_client(target_client, target).delete_ces_tool(target)
+    elif rtype_val == "ces_toolset":
+        _scoped_ces_client(target_client, target).delete_ces_toolset(target)
+    elif rtype_val == ResourceType.TOOL.value:
+        target_client.delete_tool(target)
+    elif rtype_val == ResourceType.KNOWLEDGE_BASE.value:
+        target_client.delete_knowledge_base(target, force=True)
+    elif rtype_val == "document":
+        kb_name = target.split("/documents/")[0]
+        target_client.delete_document(kb_name, target)
+    else:
+        return False
+    return True
+
+
+def _restore_updated_entry(
+    rtype_val: str,
+    target: str,
+    prev_payload: dict[str, Any],
+    target_client: DialogflowRestClient,
+) -> bool:
+    """Restores one UPDATEd resource to its pre-patch ``previous_payload``."""
+    if rtype_val == "document":
+        kb_name = target.split("/documents/")[0]
         try:
-            if rtype_val == ResourceType.CONVERSATION_PROFILE.value:
-                target_client.delete_conversation_profile(target)
-            elif rtype_val == ResourceType.COMPANION_AGENT.value:
-                target_client.delete_companion_agent(target)
-            elif rtype_val == ResourceType.GENERATOR.value:
-                target_client.delete_generator(target)
-            elif rtype_val == ResourceType.COMPANION_AGENT_WORKFLOW.value:
-                target_client.delete_workflow(target, force=True)
-            elif rtype_val == ResourceType.CES_APP.value:
-                loc = get_resource_location(target) or target_client.location
-                ces_client = (target_client if loc == target_client.location
-                              else target_client.for_scope(
-                                  target_client.project_id, loc))
-                ces_client.delete_ces_app(target)
-            elif rtype_val == ResourceType.TOOL.value:
-                target_client.delete_tool(target)
-            elif rtype_val == ResourceType.KNOWLEDGE_BASE.value:
-                target_client.delete_knowledge_base(target, force=True)
-            elif rtype_val == "document":
-                # projects/{p}/locations/{l}/knowledgeBases/{kb}/documents/{d}
-                kb_name = target.split("/documents/")[0]
-                target_client.delete_document(kb_name, target)
-            else:
-                continue
-            deleted.append(target)
+            target_client.delete_document(kb_name, target)
         except ApiError as err:
             if not err.is_not_found():
                 raise
-    return deleted
+        target_client.create_document(kb_name, prev_payload)
+        return True
+    if rtype_val == "ces_tool":
+        _scoped_ces_client(target_client, target).patch_ces_tool(
+            target,
+            prev_payload,
+            update_mask=compute_update_mask(prev_payload),
+        )
+        return True
+    if rtype_val == "ces_toolset":
+        _scoped_ces_client(target_client, target).patch_ces_toolset(
+            target,
+            prev_payload,
+            update_mask=compute_update_mask(prev_payload),
+        )
+        return True
+    try:
+        rtype = ResourceType(rtype_val)
+    except ValueError:
+        return False
+    if rtype == ResourceType.CES_APP:
+        return False
+    _patch_resource(target_client, rtype, target, prev_payload)
+    return True
+
+
+def rollback_from_id_map(
+    id_map: IdMap,
+    target_client: DialogflowRestClient,
+    restore_updates: bool = False,
+) -> list[str]:
+    """Rolls back ``CREATE``d (and optionally ``UPDATE``d) resources.
+
+    Args:
+        id_map: Execution report loaded from ``state.json``.
+        target_client: Authenticated client for the target project.
+        restore_updates: When True, also PATCHes/recreates ``UPDATE``d
+            resources back to their recorded ``previous_payload`` snapshots.
+
+    Returns:
+        Target resource names deleted or restored, in reverse execution order.
+    """
+    rolled_back: list[str] = []
+    for entry in reversed(id_map.applied):
+        op = entry.get("operation")
+        rtype_val = str(entry.get("type", ""))
+        target = str(entry.get("target", ""))
+        if not target:
+            continue
+        if op == "CREATE":
+            try:
+                if _delete_created_entry(rtype_val, target, target_client):
+                    rolled_back.append(target)
+            except ApiError as err:
+                if not err.is_not_found():
+                    raise
+        elif restore_updates and op == "UPDATE":
+            prev_payload = entry.get("previous_payload")
+            if isinstance(prev_payload, dict) and _restore_updated_entry(
+                    rtype_val, target, prev_payload, target_client):
+                rolled_back.append(target)
+    return rolled_back

@@ -180,6 +180,9 @@ def test_detect_preflight_warnings_and_external_refs() -> None:
     codes = {w.code for w in warnings}
     assert "REDACTED_SECRET" in codes
     assert "SOURCE_GCS_URI" in codes
+    gcs_warn = next(w for w in warnings if w.code == "SOURCE_GCS_URI")
+    assert "gcloud storage cp" in gcs_warn.message
+    assert "gs://prod-proj-bucket/doc.pdf" in gcs_warn.message
     assert "UNMAPPED_EXTERNAL_REF" in codes
     assert "WORKFLOWS_UNAVAILABLE_ON_SOURCE" in codes
 
@@ -363,3 +366,45 @@ def test_strip_read_only_fields_preserves_nested_variable_name() -> None:
     var_name = rewritten["steps"][0]["actions"][0]["humanAgentAction"][
         "informationCollectionAction"]["variables"][0]["name"]
     assert var_name == "account_id"
+
+
+def test_ces_nested_agent_tool_and_legacy_tool_warnings() -> None:
+    import base64
+    import io
+    import json
+    import zipfile
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr(
+            "tools/legacy.json",
+            json.dumps({"openApiTool": {
+                "name": "legacy_api"
+            }}),
+        )
+    bundle = ConfigBundle(
+        manifest=BundleManifest(source_project="dev-proj",
+                                source_location="global"),
+        tools=[{
+            "name": "projects/dev-proj/locations/global/tools/t-conn",
+            "connectorSpec": {
+                "name": "projects/dev-proj/locations/global/connections/c1"
+            },
+        }],
+        ces_apps=[{
+            "name":
+                "projects/dev-proj/locations/us/apps/a1",
+            "appContent":
+                base64.b64encode(zbuf.getvalue()).decode("ascii"),
+            "tools": [{
+                "name": "projects/dev-proj/locations/us/apps/a1/tools/ag1",
+                "agentTool": {
+                    "agent": "sub-agent"
+                },
+            }],
+        }],
+    )
+    warnings = detect_preflight_warnings(bundle, "prod-proj", "global")
+    codes = {w.code for w in warnings}
+    assert "CES_NESTED_AGENT_TOOL" in codes
+    assert "CES_LEGACY_TOOL_TYPE" in codes

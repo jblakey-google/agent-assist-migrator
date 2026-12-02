@@ -733,13 +733,27 @@ def _cmd_rollback(args: argparse.Namespace, build_client: ClientBuilder) -> int:
         for e in id_map.applied
         if e.get("operation") == "CREATE" and e.get("target")
     ]
-    if not to_delete:
-        print("Nothing to roll back (no CREATEd resources in state file).")
+    to_restore = ([
+        e["target"]
+        for e in id_map.applied
+        if e.get("operation") == "UPDATE" and e.get("target") and
+        isinstance(e.get("previous_payload"), dict)
+    ] if args.restore_updates else [])
+    if not to_delete and not to_restore:
+        print("Nothing to roll back (no matching CREATE/UPDATE resources "
+              "in state file).")
         return 0
     if not args.yes:
-        print(f"Will delete {len(to_delete)} CREATEd resource(s) in {project}:")
-        for target in reversed(to_delete):
-            print(f"  - {target}")
+        if to_delete:
+            print(f"Will delete {len(to_delete)} CREATEd resource(s) in "
+                  f"{project}:")
+            for target in reversed(to_delete):
+                print(f"  - [DELETE] {target}")
+        if to_restore:
+            print(f"Will restore {len(to_restore)} UPDATEd resource(s) in "
+                  f"{project}:")
+            for target in reversed(to_restore):
+                print(f"  - [RESTORE] {target}")
         try:
             ans = input("Proceed with rollback? [y/N]: ")
         except EOFError:
@@ -749,13 +763,26 @@ def _cmd_rollback(args: argparse.Namespace, build_client: ClientBuilder) -> int:
             return 1
 
     client = build_client(project, location, args.auth_mode, args.quota_project)
-    deleted = rollback_from_id_map(id_map, client)
+    rolled_back = rollback_from_id_map(
+        id_map,
+        client,
+        restore_updates=args.restore_updates,
+    )
+    delete_set = set(to_delete)
+    restore_set = set(to_restore)
+    deleted = [t for t in rolled_back if t in delete_set]
+    restored = [t for t in rolled_back if t in restore_set]
     if args.json:
-        print(json.dumps({"deleted": deleted}, indent=2))
+        print(json.dumps({
+            "deleted": deleted,
+            "restored": restored,
+        }, indent=2))
     else:
-        print(f"Rolled back {len(deleted)} resource(s):")
+        print(f"Rolled back {len(rolled_back)} resource(s):")
         for target in deleted:
             print(f"  [DELETE] {target}")
+        for target in restored:
+            print(f"  [RESTORE] {target}")
     return 0
 
 
@@ -1037,11 +1064,16 @@ def build_parser() -> argparse.ArgumentParser:
     # rollback
     p_rb = sub.add_parser(
         "rollback",
-        help="Delete CREATEd target resources recorded in a state.json file",
+        help="Roll back CREATEd (and optionally UPDATEd) target resources",
     )
     p_rb.add_argument("--state", required=True, help="Path to saved state JSON")
     p_rb.add_argument("--target-project", default=None)
     p_rb.add_argument("--location", default=None)
+    p_rb.add_argument(
+        "--restore-updates",
+        action="store_true",
+        help="Also restore UPDATEd resources to pre-patch snapshots",
+    )
     p_rb.add_argument("--yes", "-y", action="store_true")
     p_rb.add_argument("--json", action="store_true")
     _add_auth_args(p_rb)

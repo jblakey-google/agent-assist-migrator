@@ -55,9 +55,9 @@ Use this guide when an AI coding or ops agent drives `aa-migrate` on behalf of a
 
 5. **Recover / Verify**:
    - Verify parity with `aa-migrate diff --bundle ./bundle --target-project <dst> --map-file ./mapping.json`.
-   - If an import failed partway through and needs cleanup, undo newly created resources via:
+   - If an import failed partway through and needs cleanup, undo newly created resources (and optionally restore pre-patch snapshots) via:
      ```bash
-     aa-migrate rollback --state ./state.json
+     aa-migrate rollback --state ./state.json --restore-updates
      ```
 
 ## BPMN Conversion & Bring-Your-Own-LLM Workflow

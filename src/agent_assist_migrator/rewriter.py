@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import copy
 import io
+import json
 import os
 import re
+import shlex
 from typing import Any, Optional
 import zipfile
 
@@ -727,6 +729,56 @@ def compute_update_mask(payload: dict[str, Any]) -> list[str]:
     return sorted(k for k in payload.keys() if k not in excluded)
 
 
+def _collect_ces_tool_flags(node: Any) -> tuple[bool, set[str]]:
+    """Detects nested AgentTool trees and OpenApiTool/ConnectorTool specs."""
+    has_agent_tool = False
+    legacy_types: set[str] = set()
+
+    def _walk(obj: Any) -> None:
+        nonlocal has_agent_tool
+        if isinstance(obj, dict):
+            if ("agentTool" in obj or "agent_tool" in obj or
+                    str(obj.get("toolType", "")).upper() == "AGENT_TOOL"):
+                has_agent_tool = True
+            if "openApiTool" in obj or "open_api_tool" in obj:
+                legacy_types.add("OpenApiTool")
+            if ("connectorTool" in obj or "connector_tool" in obj or
+                    "connectorSpec" in obj or "connector_spec" in obj):
+                legacy_types.add("ConnectorTool")
+            for v in obj.values():
+                _walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+
+    _walk(node)
+    return has_agent_tool, legacy_types
+
+
+def _iter_ces_archive_json(app_content_b64: str) -> list[tuple[str, Any]]:
+    """Parses JSON entries inside a base64 CES ``exportApp`` ZIP if valid."""
+    if not app_content_b64:
+        return []
+    try:
+        raw_bytes = base64.b64decode(app_content_b64, validate=True)
+    except (ValueError, UnicodeDecodeError):
+        return []
+    if not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+        return []
+    parsed: list[tuple[str, Any]] = []
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+        for info in zf.infolist():
+            if not info.filename.lower().endswith(".json"):
+                continue
+            try:
+                parsed.append(
+                    (info.filename,
+                     json.loads(zf.read(info.filename).decode("utf-8"))))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+    return parsed
+
+
 def detect_preflight_warnings(
     bundle: ConfigBundle,
     target_project: str,
@@ -812,6 +864,10 @@ def detect_preflight_warnings(
                 )
                 if (src_project and src_project in rewritten_uri and
                         src_project != target_project):
+                    suggested_dst = rewritten_uri.replace(
+                        src_project, target_project, 1)
+                    cp_cmd = (f"gcloud storage cp {shlex.quote(uri)} "
+                              f"{shlex.quote(suggested_dst)}")
                     warnings.append(
                         BundleWarning(
                             severity=strict_sev,
@@ -821,7 +877,8 @@ def detect_preflight_warnings(
                                 f"Document contentUri '{uri}' still references "
                                 f"source project '{src_project}'. Ensure "
                                 "target Dialogflow service agent has GCS read "
-                                "access or remap via string_replacements."),
+                                f"access, or copy & remap via "
+                                f"string_replacements (e.g. `{cp_cmd}`)."),
                         ))
 
     # 3. Check external references & regional alignment (Anti-Frankenstein)
@@ -921,6 +978,54 @@ def detect_preflight_warnings(
                     "UNIMPLEMENTED on source project (not allowlisted); no "
                     "workflows were exported."),
             ))
+
+    # 5. Inspect CES apps (tools, toolsets, appContent ZIP) & Connector tools
+    for tool in bundle.tools:
+        t_name = tool.get("name") or get_display_name(tool)
+        _, legacy = _collect_ces_tool_flags(tool)
+        if legacy:
+            legacy_str = ", ".join(sorted(legacy))
+            warnings.append(
+                BundleWarning(
+                    severity="warning",
+                    resource_name=t_name,
+                    code="CES_LEGACY_TOOL_TYPE",
+                    message=(f"Tool '{t_name}' uses {legacy_str} "
+                             "which may require re-authorization or fail in "
+                             "restricted target projects."),
+                ))
+
+    for app in bundle.ces_apps:
+        app_name = app.get("name") or get_display_name(app)
+        nodes: list[Any] = []
+        nodes.extend(app.get("tools") or [])
+        nodes.extend(app.get("toolsets") or [])
+        for _, parsed_json in _iter_ces_archive_json(app.get("appContent", "")):
+            nodes.append(parsed_json)
+        has_agent_tool, legacy_types = _collect_ces_tool_flags(nodes)
+        if has_agent_tool:
+            warnings.append(
+                BundleWarning(
+                    severity="warning",
+                    resource_name=app_name,
+                    code="CES_NESTED_AGENT_TOOL",
+                    message=(f"CES app '{app_name}' contains nested AgentTool "
+                             "definitions; verify sub-agent and inner tool "
+                             "references are mapped in mapping.json."),
+                ))
+        if legacy_types:
+            legacy_str = ", ".join(sorted(legacy_types))
+            warnings.append(
+                BundleWarning(
+                    severity="warning",
+                    resource_name=app_name,
+                    code="CES_LEGACY_TOOL_TYPE",
+                    message=(
+                        f"CES app '{app_name}' contains legacy/restricted "
+                        f"{legacy_str} tool definitions "
+                        "which may be blocked on importApp or require target "
+                        "integration setup."),
+                ))
 
     return warnings
 

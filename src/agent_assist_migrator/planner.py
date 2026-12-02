@@ -259,16 +259,92 @@ def ordered_items_for_type(bundle: ConfigBundle,
     return mapping[resource_type]
 
 
-def find_missing_ces_children(
+@dataclass
+class CesChildDiff:
+    """Planned CES child tool/toolset additions and PATCH updates."""
+
+    missing_tools: list[dict[str, Any]] = field(default_factory=list)
+    missing_toolsets: list[dict[str, Any]] = field(default_factory=list)
+    update_tools: list[tuple[dict[str, Any], dict[str, Any],
+                             dict[str, Any]]] = field(default_factory=list)
+    update_toolsets: list[tuple[dict[str, Any], dict[str, Any],
+                                dict[str, Any]]] = field(default_factory=list)
+
+
+def _match_ces_children(
+    src_items: list[dict[str, Any]],
+    existing_items: list[dict[str, Any]],
+    *,
+    src_project: str,
+    src_location: str,
+    dst_project: str,
+    dst_location: str,
+    id_map: dict[str, str],
+    mapping: MappingConfig,
+) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], dict[str, Any],
+                                            dict[str, Any]]]]:
+    """Partitions CES tools or toolsets into (missing, drifted_updates)."""
+    by_id = {
+        get_resource_id(e): e for e in existing_items if get_resource_id(e)
+    }
+    by_name = {
+        (e.get("displayName") or "").strip(): e
+        for e in existing_items
+        if (e.get("displayName") or "").strip()
+    }
+    missing: list[dict[str, Any]] = []
+    updates: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+    for item in src_items:
+        sid = get_resource_id(item)
+        dn = (item.get("displayName") or "").strip()
+        match = by_id.get(sid) or (by_name.get(dn) if dn else None)
+        if match is None:
+            missing.append(item)
+            continue
+        desired = rewrite_resource_payload(
+            item,
+            src_project=src_project,
+            src_location=src_location,
+            dst_project=dst_project,
+            dst_location=dst_location,
+            id_map=id_map,
+            mapping=mapping,
+            strip_readonly=True,
+        )
+        d_norm = canonicalize_for_diff(
+            desired,
+            src_project=dst_project,
+            src_location=dst_location,
+            dst_project=dst_project,
+            dst_location=dst_location,
+        )
+        e_norm = canonicalize_for_diff(
+            match,
+            src_project=dst_project,
+            src_location=dst_location,
+            dst_project=dst_project,
+            dst_location=dst_location,
+        )
+        if diff_dicts(d_norm, e_norm):
+            updates.append((item, match, desired))
+    return missing, updates
+
+
+def plan_ces_child_sync(
     source_app: dict[str, Any],
     target_app_name: str,
     target_client: DialogflowRestClient,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Finds CES tools/toolsets in ``source_app`` missing in target."""
+    *,
+    src_project: str = "",
+    src_location: str = "global",
+    id_map: Optional[dict[str, str]] = None,
+    mapping: Optional[MappingConfig] = None,
+) -> CesChildDiff:
+    """Computes missing and drifted CES tools/toolsets against target app."""
     src_tools = source_app.get("tools") or []
     src_toolsets = source_app.get("toolsets") or []
     if not src_tools and not src_toolsets:
-        return [], []
+        return CesChildDiff()
 
     loc = get_resource_location(target_app_name) or target_client.location
     ces_client = (target_client if loc == target_client.location else
@@ -282,29 +358,44 @@ def find_missing_ces_children(
     except ApiError:
         existing_toolsets = []
 
-    existing_tool_ids = {
-        get_resource_id(t) for t in existing_tools if get_resource_id(t)
-    }
-    existing_tool_names = {(t.get("displayName") or "").strip()
-                           for t in existing_tools
-                           if (t.get("displayName") or "").strip()}
-    missing_tools = [
-        t for t in src_tools if get_resource_id(t) not in existing_tool_ids and
-        (t.get("displayName") or "").strip() not in existing_tool_names
-    ]
+    res_map = id_map or {}
+    cfg = mapping or MappingConfig()
+    m_tools, u_tools = _match_ces_children(
+        src_tools,
+        existing_tools,
+        src_project=src_project,
+        src_location=src_location,
+        dst_project=target_client.project_id,
+        dst_location=loc,
+        id_map=res_map,
+        mapping=cfg,
+    )
+    m_toolsets, u_toolsets = _match_ces_children(
+        src_toolsets,
+        existing_toolsets,
+        src_project=src_project,
+        src_location=src_location,
+        dst_project=target_client.project_id,
+        dst_location=loc,
+        id_map=res_map,
+        mapping=cfg,
+    )
+    return CesChildDiff(
+        missing_tools=m_tools,
+        missing_toolsets=m_toolsets,
+        update_tools=u_tools,
+        update_toolsets=u_toolsets,
+    )
 
-    existing_ts_ids = {
-        get_resource_id(ts) for ts in existing_toolsets if get_resource_id(ts)
-    }
-    existing_ts_names = {(ts.get("displayName") or "").strip()
-                         for ts in existing_toolsets
-                         if (ts.get("displayName") or "").strip()}
-    missing_toolsets = [
-        ts for ts in src_toolsets
-        if get_resource_id(ts) not in existing_ts_ids and
-        (ts.get("displayName") or "").strip() not in existing_ts_names
-    ]
-    return missing_tools, missing_toolsets
+
+def find_missing_ces_children(
+    source_app: dict[str, Any],
+    target_app_name: str,
+    target_client: DialogflowRestClient,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Finds CES tools/toolsets in ``source_app`` missing in target."""
+    diff = plan_ces_child_sync(source_app, target_app_name, target_client)
+    return diff.missing_tools, diff.missing_toolsets
 
 
 def compute_plan_fingerprint(
@@ -570,25 +661,47 @@ def build_migration_plan(
                     continue
 
                 if rtype == ResourceType.CES_APP:
-                    if add_missing_tools:
-                        m_tools, m_toolsets = find_missing_ces_children(
-                            item, existing_name, target_client)
-                        if m_tools or m_toolsets:
-                            plan.actions.append(
-                                PlannedAction(
-                                    resource_type=rtype,
-                                    operation=ActionOp.UPDATE,
-                                    source_name=src_name,
-                                    target_name=existing_name,
-                                    display_name=display,
-                                    reason=(f"Add {len(m_tools)} CES tool(s), "
-                                            f"{len(m_toolsets)} toolset(s)"),
-                                    extra={
-                                        "missing_ces_tools": len(m_tools),
-                                        "missing_ces_toolsets": len(m_toolsets),
-                                    },
-                                ))
-                            continue
+                    ces_diff = plan_ces_child_sync(
+                        item,
+                        existing_name,
+                        target_client,
+                        src_project=src_project,
+                        src_location=src_location,
+                        id_map=projected_id_map,
+                        mapping=mapping,
+                    )
+                    m_tools = (ces_diff.missing_tools
+                               if add_missing_tools else [])
+                    m_ts = (ces_diff.missing_toolsets
+                            if add_missing_tools else [])
+                    u_tools = (ces_diff.update_tools
+                               if eff_policy == ConflictPolicy.UPDATE else [])
+                    u_ts = (ces_diff.update_toolsets
+                            if eff_policy == ConflictPolicy.UPDATE else [])
+                    if m_tools or m_ts or u_tools or u_ts:
+                        parts: list[str] = []
+                        if m_tools or m_ts:
+                            parts.append(f"Add {len(m_tools)} CES tool(s), "
+                                         f"{len(m_ts)} toolset(s)")
+                        if u_tools or u_ts:
+                            parts.append(f"PATCH {len(u_tools)} CES tool(s), "
+                                         f"{len(u_ts)} toolset(s)")
+                        plan.actions.append(
+                            PlannedAction(
+                                resource_type=rtype,
+                                operation=ActionOp.UPDATE,
+                                source_name=src_name,
+                                target_name=existing_name,
+                                display_name=display,
+                                reason="; ".join(parts),
+                                extra={
+                                    "missing_ces_tools": len(m_tools),
+                                    "missing_ces_toolsets": len(m_ts),
+                                    "updated_ces_tools": len(u_tools),
+                                    "updated_ces_toolsets": len(u_ts),
+                                },
+                            ))
+                        continue
                     plan.actions.append(
                         PlannedAction(
                             resource_type=rtype,

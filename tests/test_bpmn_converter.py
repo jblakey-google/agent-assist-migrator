@@ -244,3 +244,45 @@ def test_convert_bpmn_inline_subflows_lang_both_and_init_tool_map(
     fr_msg = fr_wf["steps"][0]["actions"][0]["humanAgentAction"][
         "informationalResponseAction"]["messageSuggestionConfig"]["content"]
     assert "Verifier" in fr_msg
+
+
+def test_compound_and_mixed_conditions_validate_cleanly(tmp_path: Path) -> None:
+    xml_path = tmp_path / "compound_conds.xml"
+    xml_path.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_Cond" name="Compound Conditions Flow">
+    <bpmn:startEvent id="start_1" />
+    <bpmn:task id="task_ask" name="Visit Needed" type="yesno">
+      <bpmn:stepQuestionEn><![CDATA[<p>Need visit?</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepSignalsEn><![CDATA[<p id='y'>1. Yes</p><p id='n'>2. No</p>]]></bpmn:stepSignalsEn>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw_1" />
+    <bpmn:task id="task_yes" name="Schedule Visit" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Book visit.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:task id="task_no" name="Close Case" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Close case.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:endEvent id="end_1" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start_1" targetRef="task_ask" />
+    <bpmn:sequenceFlow id="f2" sourceRef="task_ask" targetRef="gw_1" />
+    <bpmn:sequenceFlow id="f3" sourceRef="gw_1" targetRef="task_yes" name="1.yes" condition="tw.local.answer%3D%3D%22y%22" />
+    <bpmn:sequenceFlow id="f4" sourceRef="gw_1" targetRef="task_no" name="1.no and transfer" condition="tw.local.answer%3D%3D%22n%22%26%26%20tw.local.route%3D%3D%22transfer%22" />
+    <bpmn:sequenceFlow id="f5" sourceRef="gw_1" targetRef="task_no" name="2.no" condition="tw.local.answer%3D%3D%22n%22" />
+    <bpmn:sequenceFlow id="f6" sourceRef="task_yes" targetRef="end_1" />
+    <bpmn:sequenceFlow id="f7" sourceRef="task_no" targetRef="end_1" />
+  </bpmn:process>
+</bpmn:definitions>""",
+        encoding="utf-8",
+    )
+    wf, _ = convert_bpmn_file(xml_path, project_id="demo-proj")
+    report = validate_workflow(wf)
+    assert not report.errors
+    assert not report.warnings
+    ask_step = next(s for s in wf["steps"] if s["id"] == "task_ask")
+    to_no = next(
+        t for t in ask_step["transitions"] if t["targetStepId"] == "task_no")
+    assert to_no["condition"]["variableCondition"] == (
+        "task_ask_choice = 'n' AND route = 'transfer' OR "
+        "task_ask_choice = 'n'")

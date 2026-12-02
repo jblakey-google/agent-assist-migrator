@@ -140,18 +140,7 @@ class FakeCloudStore:
             return _FakeHttpResponse(copy.deepcopy(self.resources[rel]))
 
         if method == "PATCH" and rel in self.resources:
-            existing = copy.deepcopy(self.resources[rel])
-            update_mask = query.get("updateMask", [""])[0]
-            if update_mask:
-                for field_name in update_mask.split(","):
-                    if field_name in body:
-                        existing[field_name] = copy.deepcopy(body[field_name])
-                    else:
-                        existing.pop(field_name, None)
-            else:
-                existing.update(copy.deepcopy(body))
-            self.resources[rel] = existing
-            return _FakeHttpResponse(copy.deepcopy(existing))
+            return self._apply_patch(rel, query, body)
 
         if method == "DELETE" and rel in self.resources:
             self.resources.pop(rel, None)
@@ -161,6 +150,26 @@ class FakeCloudStore:
             return _FakeHttpResponse({})
 
         raise self._http_error(404, req.full_url, f"Not found: {rel}")
+
+    def _apply_patch(
+        self,
+        rel: str,
+        query: dict[str, list[str]],
+        body: dict[str, Any],
+    ) -> _FakeHttpResponse:
+        """Applies a FieldMask-aware PATCH to a stored resource."""
+        existing = copy.deepcopy(self.resources[rel])
+        update_mask = query.get("updateMask", [""])[0]
+        if update_mask:
+            for field_name in update_mask.split(","):
+                if field_name in body:
+                    existing[field_name] = copy.deepcopy(body[field_name])
+                else:
+                    existing.pop(field_name, None)
+        else:
+            existing.update(copy.deepcopy(body))
+        self.resources[rel] = existing
+        return _FakeHttpResponse(copy.deepcopy(existing))
 
     def _create(
         self,
@@ -268,6 +277,8 @@ class FakeCloudStore:
             })
         if method == "GET" and rel in self.resources:
             return _FakeHttpResponse(copy.deepcopy(self.resources[rel]))
+        if method == "PATCH" and rel in self.resources:
+            return self._apply_patch(rel, parsed_query, body)
         if method == "DELETE" and rel in self.resources:
             self.resources.pop(rel, None)
             prefix = f"{rel}/"

@@ -838,6 +838,32 @@ class DialogflowRestClient:
             base_url=self._ces_url,
         )
 
+    def patch_ces_tool(
+        self,
+        tool_name: str,
+        payload: dict[str, Any],
+        update_mask: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Updates an existing Tool inside a CES v1beta app."""
+        params = ({
+            "updateMask": ",".join(update_mask)
+        } if update_mask else None)
+        return self.request(
+            "PATCH",
+            f"/v1beta/{tool_name}",
+            query_params=params,
+            body=payload,
+            base_url=self._ces_url,
+        )
+
+    def delete_ces_tool(self, tool_name: str) -> dict[str, Any]:
+        """Deletes a Tool inside a CES v1beta app."""
+        return self.request(
+            "DELETE",
+            f"/v1beta/{tool_name}",
+            base_url=self._ces_url,
+        )
+
     def list_ces_toolsets(self, app_name: str) -> list[dict[str, Any]]:
         """Lists Toolsets inside a CES v1beta app."""
         return self._list_paginated(
@@ -859,5 +885,31 @@ class DialogflowRestClient:
             f"/v1beta/{app_name}/toolsets",
             query_params=params,
             body=payload,
+            base_url=self._ces_url,
+        )
+
+    def patch_ces_toolset(
+        self,
+        toolset_name: str,
+        payload: dict[str, Any],
+        update_mask: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Updates an existing Toolset inside a CES v1beta app."""
+        params = ({
+            "updateMask": ",".join(update_mask)
+        } if update_mask else None)
+        return self.request(
+            "PATCH",
+            f"/v1beta/{toolset_name}",
+            query_params=params,
+            body=payload,
+            base_url=self._ces_url,
+        )
+
+    def delete_ces_toolset(self, toolset_name: str) -> dict[str, Any]:
+        """Deletes a Toolset inside a CES v1beta app."""
+        return self.request(
+            "DELETE",
+            f"/v1beta/{toolset_name}",
             base_url=self._ces_url,
         )

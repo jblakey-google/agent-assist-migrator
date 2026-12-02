@@ -15,6 +15,7 @@ from agent_assist_migrator.models import (
     ActionOp,
     ConflictPolicy,
     MappingConfig,
+    ResourceType,
 )
 from agent_assist_migrator.planner import build_migration_plan
 
@@ -647,3 +648,80 @@ def test_unpublished_skipped_child_and_cli_rollback(
         ["rollback", "--state", str(rb_state), "--yes"],
         client_builder=builder) == 0
     assert dst_tool not in fake_store.resources
+
+
+def test_ces_tool_patch_and_rollback_restore_updates(
+    fake_store: FakeCloudStore,
+    tmp_path: Path,
+) -> None:
+    src_app = "projects/dev-proj/locations/us/apps/ces-dev"
+    dst_app = "projects/prod-proj/locations/us/apps/ces-dev"
+    fake_store.resources[f"{src_app}/tools/t-patch"] = {
+        "name": f"{src_app}/tools/t-patch",
+        "displayName": "Patch Tool",
+        "clientFunction": {
+            "name": "patch_fn",
+            "description": "Updated v2",
+        },
+    }
+    fake_store.resources[dst_app] = {
+        "name": dst_app,
+        "displayName": "Sample CES Tools",
+    }
+    fake_store.resources[f"{dst_app}/tools/t-patch"] = {
+        "name": f"{dst_app}/tools/t-patch",
+        "displayName": "Patch Tool",
+        "clientFunction": {
+            "name": "patch_fn",
+            "description": "Original v1",
+        },
+    }
+    dst_prof = ("projects/prod-proj/locations/us/conversationProfiles/"
+                "prof-existing")
+    fake_store.resources[dst_prof] = {
+        "name": dst_prof,
+        "displayName": "voice-companion-en",
+        "languageCode": "fr-CA",
+    }
+
+    src = _make_client(fake_store, "dev-proj")
+    dst = _make_client(fake_store, "prod-proj")
+    mapping = MappingConfig(ces_app_map={src_app: dst_app})
+    bundle = export_bundle(src, profiles=["prof-en-1"], include_ces_apps=True)
+
+    plan = build_migration_plan(bundle, dst, mapping=mapping)
+    ces_act = next(
+        a for a in plan.actions if a.resource_type == ResourceType.CES_APP)
+    assert ces_act.operation == ActionOp.UPDATE
+    assert ces_act.extra["updated_ces_tools"] == 1
+
+    state_path = tmp_path / "restore_state.json"
+    id_map = import_bundle(bundle, dst, mapping=mapping, state_out=state_path)
+    assert (fake_store.resources[f"{dst_app}/tools/t-patch"]["clientFunction"]
+            ["description"] == "Updated v2")
+    assert fake_store.resources[dst_prof]["languageCode"] == "en-US"
+    assert any(e["type"] == "ces_tool" and e["operation"] == "UPDATE" and
+               isinstance(e.get("previous_payload"), dict)
+               for e in id_map.applied)
+
+    def builder(
+        project_id: str,
+        location: str,
+        auth_mode: str = "auto",
+        quota_project: str | None = None,
+    ) -> DialogflowRestClient:
+        del auth_mode, quota_project
+        return _make_client(fake_store, project_id, location)
+
+    assert main(
+        ["rollback", "--state",
+         str(state_path), "--restore-updates", "--yes"],
+        client_builder=builder,
+    ) == 0
+    # Restored pre-patch values for both CES tool and ConversationProfile
+    assert (fake_store.resources[f"{dst_app}/tools/t-patch"]["clientFunction"]
+            ["description"] == "Original v1")
+    assert fake_store.resources[dst_prof]["languageCode"] == "fr-CA"
+    # Newly created downstream resources were deleted in reverse order
+    assert ("projects/prod-proj/locations/us/tools/tool-billing"
+            not in fake_store.resources)

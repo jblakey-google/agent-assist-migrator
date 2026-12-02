@@ -164,7 +164,7 @@ aa-migrate migrate \
 
 - **Standalone selection & workflow views**: pass `--workflow`, `--companion-agent`, `--generator`, or `--tool` with `--workflow-version DRAFT|LIVE` on `export` / `migrate`.
 - **Conflict policies & per-resource decisions**: default `--on-conflict update` overwrites matched resources in an IaC workflow (`--on-conflict skip` reuses existing targets; `--on-conflict create-new` allocates `{id}-copyN` or suffixed `displayName`s). Use `--interactive` or `--decisions-file decisions.json` (`overwrite`, `reuse`, `create-new`, `bind`) to resolve conflicts per resource, or `--ignore-conflicts` to auto-confirm and resolve ambiguous name matches.
-- **Drift guard & crash-safe rollback**: save a plan via `aa-migrate plan ... --out plan.json` and enforce bundle + target parity with `aa-migrate import ... --plan-file plan.json`. State is flushed incrementally to `--state-out state.json`, allowing clean teardown of newly created resources via `aa-migrate rollback --state state.json`.
+- **Drift guard & crash-safe rollback**: save a plan via `aa-migrate plan ... --out plan.json` and enforce bundle + target parity with `aa-migrate import ... --plan-file plan.json`. State is flushed incrementally to `--state-out state.json`, allowing clean teardown of newly created resources (and `--restore-updates` pre-patch restoration of `UPDATE`d resources) via `aa-migrate rollback --state state.json`.
 - **Structured Workflow JSON Schema, Validation & Batch Import**: see [docs/workflow-schema.md](docs/workflow-schema.md), validate JSON files via `aa-migrate workflow validate ./workflows/`, and batch-import with optional agent attachment via `aa-migrate workflow import-batch ./workflows/ --project my-staging-project --publish --companion-agent my-ca --yes`.
 - **BPMN 2.0 XML Conversion (`--inline-subflows` & BYO-LLM)**:
   - Discover recurring function tasks first: `aa-migrate convert-bpmn ./bpmn/ --init-tool-map tool_map.json`
@@ -175,7 +175,7 @@ aa-migrate migrate \
 
 ## Known Limitations
 
-- **Non-atomic across stores**: Dialogflow `ConversationProfile`, Agent Assist resources (`CompanionAgent`/`Workflow`/`Generator`/`Tool`), and CX Agent Studio (`CES`) live in separate storage systems; client-side writes execute sequentially in dependency order (`rollback --state` recovers partial `CREATE`s).
+- **Non-atomic across stores**: Dialogflow `ConversationProfile`, Agent Assist resources (`CompanionAgent`/`Workflow`/`Generator`/`Tool`), and CX Agent Studio (`CES`) live in separate storage systems; client-side writes execute sequentially in dependency order (`rollback --state` recovers partial `CREATE`s, and `--restore-updates` restores recorded `UPDATE` snapshots).
 - **Private GCS objects & IAM**: Knowledge Base `Document` definitions are synced and overwritten on update, while cross-project `gs://` object copies and service-agent bucket permissions remain the caller's responsibility.
 - **Gated `v2beta1` workflow visibility**: Some environments hide `companionAgentWorkflows` (`404 UNIMPLEMENTED`) or strip `NESTED_WORKFLOW` fields without allowlisting (`--inline-subflows` avoids runtime nesting on Day 1).
 - **Versioning**: Versioned workflows are only published when `--publish-workflows` / `--publish` is passed explicitly.
