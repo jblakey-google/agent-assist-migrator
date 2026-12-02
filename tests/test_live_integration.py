@@ -21,6 +21,8 @@ CES_LOCATION = os.environ.get("AA_MIGRATE_CES_LOCATION", "us").strip() or "us"
 AUTH_MODE = os.environ.get("AA_MIGRATE_AUTH_MODE", "auto").strip() or "auto"
 EXISTING_PROFILE = os.environ.get("AA_MIGRATE_EXISTING_PROFILE", "").strip()
 MAP_FILE = os.environ.get("AA_MIGRATE_MAP_FILE", "").strip()
+SKIP_TEARDOWN = os.environ.get("AA_MIGRATE_SKIP_TEARDOWN",
+                               "").strip().lower() in ("1", "true", "yes")
 
 _SKIP_REASON = (
     "Set AA_MIGRATE_SRC_PROJECT and AA_MIGRATE_DST_PROJECT to run live GCP "
@@ -40,6 +42,13 @@ def _teardown_resources(
     created: list[tuple[str, str]],
 ) -> list[str]:
     """Deletes created resources in reverse dependency order, ignoring 404s."""
+    if SKIP_TEARDOWN:
+        if created:
+            print(f"\n[AA_MIGRATE_SKIP_TEARDOWN=1] Retained in "
+                  f"{client.project_id}:")
+            for kind, name in created:
+                print(f"  - ({kind}) {name}")
+        return []
     errors: list[str] = []
     order = {
         "profile": 0,

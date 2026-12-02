@@ -182,4 +182,4 @@ AA_MIGRATE_LOCATION=global \
 make test-live
 ```
 
-Optionally pass `AA_MIGRATE_EXISTING_PROFILE=<profile-id>` (and `AA_MIGRATE_MAP_FILE=./mapping.json`) to also test cloning an existing profile into the target project and tearing down the cloned resources afterward.
+Optionally pass `AA_MIGRATE_EXISTING_PROFILE=<profile-id>` (and `AA_MIGRATE_MAP_FILE=./mapping.json`) to also test cloning an existing profile into the target project and tearing down the cloned resources afterward. Set `AA_MIGRATE_SKIP_TEARDOWN=1` to keep created resources in GCP for manual Console inspection instead of deleting them.
