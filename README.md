@@ -12,7 +12,7 @@ Built as a deterministic, zero-dependency Python CLI running directly under the 
 
 1. **Knowledge Bases & Documents** (`projects/*/locations/*/knowledgeBases/*` + `/documents/*`)
 2. **Dialogflow Tools** (`projects/*/locations/*/tools/*`, preserves `toolId` when `--preserve-ids` is enabled)
-3. **CES Apps** *(optional via `--include-ces-apps`, `--add-missing-tools`)* (`ces.googleapis.com/v1beta` `exportApp` / `importApp` + missing `tools`/`toolsets`)
+3. **CES Apps** *(optional via `--include-ces-apps`, `--add-missing-tools`)* (`ces.googleapis.com/v1beta` `exportApp` / `importApp` with embedded archive reference rewriting, `tools`/`toolsets` creation & `PATCH` sync, and preflight warnings for nested `AgentTool` / `OpenApiTool` / `ConnectorTool` definitions)
 4. **Companion Agent Workflows** (`projects/*/locations/*/companionAgentWorkflows/*`, preserves `companionAgentWorkflowId`, topologically sorts & publishes `NESTED_WORKFLOW` children before parents, gracefully skipped with a warning if target returns `404 UNIMPLEMENTED`)
 5. **Generators** (`projects/*/locations/*/generators/*`, preserves `generatorId`)
 6. **Companion Agents** (`projects/*/locations/*/companionAgents/*`, preserves `companionAgentId`)
@@ -53,9 +53,9 @@ Every request sends `x-goog-user-project` (defaults to the source/target project
 
 ## Quickstart Workflows
 
-### 1. Export a Conversation Profile & All Dependencies
+### 1. Inspect or Export a Conversation Profile & All Dependencies
 
-Export a specific profile (by ID, full resource name, or `displayName`) and automatically crawl its Companion Agent, Generators, Tools, Knowledge Bases, and Workflows into a Git-friendly directory bundle:
+List existing profiles, Companion Agents, Workflows, Generators, Tools, Knowledge Bases, or CES apps in a project (`aa-migrate list --project my-dev-project --location us`), then export a specific profile (by ID, full resource name, or `displayName`) and automatically crawl its dependencies into a Git-friendly directory bundle:
 
 ```bash
 aa-migrate export \
@@ -176,7 +176,7 @@ aa-migrate migrate \
 ## Known Limitations
 
 - **Non-atomic across stores**: Dialogflow `ConversationProfile`, Agent Assist resources (`CompanionAgent`/`Workflow`/`Generator`/`Tool`), and CX Agent Studio (`CES`) live in separate storage systems; client-side writes execute sequentially in dependency order (`rollback --state` recovers partial `CREATE`s, and `--restore-updates` restores recorded `UPDATE` snapshots).
-- **Private GCS objects & IAM**: Knowledge Base `Document` definitions are synced and overwritten on update, while cross-project `gs://` object copies and service-agent bucket permissions remain the caller's responsibility.
+- **Private GCS objects & IAM**: Knowledge Base `Document` definitions are synced and overwritten on update, and `SOURCE_GCS_URI` preflight warnings emit a ready-to-run `gcloud storage cp` snippet when `contentUri` still points to the source project; executing the object copy and granting target service-agent bucket permissions remain the caller's responsibility.
 - **Gated `v2beta1` workflow visibility**: Some environments hide `companionAgentWorkflows` (`404 UNIMPLEMENTED`) or strip `NESTED_WORKFLOW` fields without allowlisting (`--inline-subflows` avoids runtime nesting on Day 1).
 - **Versioning**: Versioned workflows are only published when `--publish-workflows` / `--publish` is passed explicitly.
 
@@ -192,7 +192,7 @@ make lint
 
 ### Live GCP Integration Validation
 
-To validate end-to-end against two live GCP projects (creates a synthetic Tool → Generator → Workflow → Companion Agent → Conversation Profile from scratch, exports, imports, verifies parity/updates, and tears down both projects):
+To validate end-to-end against two live GCP projects (creates a synthetic CES App/Tool → Tool → Generator → Workflow → Companion Agent → Conversation Profile from scratch, runs export/import/diff/update roundtrips plus live `convert-bpmn --inline-subflows` `SYSTEM_ACTION` publishing, and tears down both projects):
 
 ```bash
 AA_MIGRATE_SRC_PROJECT=my-dev-project \
