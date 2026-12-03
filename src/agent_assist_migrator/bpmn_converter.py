@@ -26,7 +26,19 @@ _PASSTHROUGH_TAGS = frozenset({
 
 _BOILERPLATE_TASK_NAMES = frozenset({"initialize bo variables"})
 
-_TW_EQ_RE = re.compile(r'tw\.local\.([A-Za-z0-9_.]+)\s*(==|!=)\s*"([^"]*)"')
+_TW_EQ_RE = re.compile(
+    r'tw\.local\.([A-Za-z0-9_.]+)\s*(==|!=)\s*(?:"([^"]*)"|\'([^\']*)\')')
+_TW_CMP_RE = re.compile(
+    r"tw\.local\.([A-Za-z0-9_.]+)\s*(==|!=|>=|<=|>|<)\s*"
+    r"(-?\d+(?:\.\d+)?|true|false)\b",
+    re.IGNORECASE,
+)
+_TW_STR_METHOD_RE = re.compile(
+    r"tw\.local\.([A-Za-z0-9_.]+)\.(includes|startsWith|endsWith)"
+    r'\(\s*(?:"([^"]*)"|\'([^\']*)\')\s*\)')
+_TW_INDEXOF_RE = re.compile(
+    r'tw\.local\.([A-Za-z0-9_.]+)\.indexOf\(\s*(?:"([^"]*)"|\'([^\']*)\')\s*\)'
+    r"\s*(?:!=\s*-1|>=\s*0|>\s*-1)")
 _JS_MATCH_RE = re.compile(r"match\(/([^/]+)/[a-z]*\)", re.IGNORECASE)
 _LEAD_NUM_RE = re.compile(r"^\d+[\s._-]*")
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -169,6 +181,50 @@ def _clean_nl_label(raw: str) -> str:
     return " ".join(words).strip()
 
 
+def _translate_tw_clause(
+    part: str,
+    decision_var: Optional[str],
+) -> Optional[str]:
+    """Translates one ``tw.local.*`` JS clause into a CA condition clause."""
+
+    def _target(var_raw: str) -> str:
+        return (decision_var if decision_var and var_raw == "answer" else
+                sanitize_id(var_raw, "answer"))
+
+    eq_m = _TW_EQ_RE.fullmatch(part)
+    if eq_m:
+        var_raw, op, dq_val, sq_val = eq_m.groups()
+        val = dq_val if dq_val is not None else (sq_val or "")
+        ca_op = "!=" if op == "!=" else "="
+        safe_val = val.replace("'", "\\'")
+        return f"{_target(var_raw)} {ca_op} '{safe_val}'"
+
+    cmp_m = _TW_CMP_RE.fullmatch(part)
+    if cmp_m:
+        var_raw, op, scalar = cmp_m.groups()
+        ca_op = "=" if op == "==" else op
+        norm_scalar = (scalar.lower()
+                       if scalar.lower() in ("true", "false") else scalar)
+        return f"{_target(var_raw)} {ca_op} {norm_scalar}"
+
+    str_m = _TW_STR_METHOD_RE.fullmatch(part)
+    if str_m:
+        var_raw, method, dq_val, sq_val = str_m.groups()
+        val = dq_val if dq_val is not None else (sq_val or "")
+        ca_method = "contains" if method == "includes" else method
+        safe_val = val.replace("'", "\\'")
+        return f"{_target(var_raw)}.{ca_method}('{safe_val}')"
+
+    idx_m = _TW_INDEXOF_RE.fullmatch(part)
+    if idx_m:
+        var_raw, dq_val, sq_val = idx_m.groups()
+        val = dq_val if dq_val is not None else (sq_val or "")
+        safe_val = val.replace("'", "\\'")
+        return f"{_target(var_raw)}.contains('{safe_val}')"
+
+    return None
+
+
 def _parse_condition(
     raw_cond: str,
     edge_name: str,
@@ -187,7 +243,7 @@ def _parse_condition(
             return False, {"variableCondition": nl}
         return False, None
 
-    # Attempt structured tw.local equality clause translation (up to 3 OR/AND).
+    # Attempt structured tw.local clause translation (up to 3 OR/AND).
     has_or = "||" in decoded
     has_and = "&&" in decoded
     if "match(" not in decoded and not (has_or and has_and):
@@ -197,16 +253,11 @@ def _parse_condition(
         clauses: list[str] = []
         valid_eq = bool(parts) and len(parts) <= 3
         for part in parts:
-            m = _TW_EQ_RE.fullmatch(part)
-            if not m:
+            translated = _translate_tw_clause(part, decision_var)
+            if not translated:
                 valid_eq = False
                 break
-            var_raw, op, val = m.groups()
-            target_var = (decision_var if decision_var and var_raw == "answer"
-                          else sanitize_id(var_raw, "answer"))
-            ca_op = "!=" if op == "!=" else "="
-            safe_val = val.replace("'", "\\'")
-            clauses.append(f"{target_var} {ca_op} '{safe_val}'")
+            clauses.append(translated)
         if valid_eq and clauses:
             return False, {"variableCondition": joiner.join(clauses)}
 

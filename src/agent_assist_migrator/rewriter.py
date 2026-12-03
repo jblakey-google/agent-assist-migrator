@@ -80,6 +80,27 @@ _RESOURCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
                    r"/namespaces/[^/]+/services/[^/]+$"),
     ),
     (
+        "secret_version",
+        re.compile(r"^projects/(?P<project>[^/]+)/secrets/(?P<secret>[^/]+)"
+                   r"/versions/[^/]+$"),
+    ),
+    (
+        "secret",
+        re.compile(r"^projects/(?P<project>[^/]+)/secrets/[^/]+$"),
+    ),
+    (
+        "inspect_template",
+        re.compile(
+            r"^projects/(?P<project>[^/]+)(?:/locations/(?P<location>[^/]+))?"
+            r"/inspectTemplates/[^/]+$"),
+    ),
+    (
+        "deidentify_template",
+        re.compile(
+            r"^projects/(?P<project>[^/]+)(?:/locations/(?P<location>[^/]+))?"
+            r"/deidentifyTemplates/[^/]+$"),
+    ),
+    (
         "security_settings",
         re.compile(
             r"^projects/(?P<project>[^/]+)(?:/locations/(?P<location>[^/]+))?"
@@ -104,6 +125,32 @@ _WORKFLOW_NAME_RE = re.compile(
     r"projects/[^/]+/locations/[^/]+/companionAgentWorkflows/[A-Za-z0-9_-]+")
 
 _INLINE_TOOL_TAG_RE = re.compile(r"\{@TOOL:\s*([^}]+?)\s*\}")
+_EMBEDDED_REF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "secret_version",
+        re.compile(r"projects/[^/\s\"'`}]+/secrets/[^/\s\"'`}]+/"
+                   r"versions/[^/\s\"'`}]+"),
+    ),
+    (
+        "secret",
+        re.compile(r"projects/[^/\s\"'`}]+/secrets/[^/\s\"'`}]+"),
+    ),
+    (
+        "service_directory",
+        re.compile(r"projects/[^/\s\"'`}]+/locations/[^/\s\"'`}]+/"
+                   r"namespaces/[^/\s\"'`}]+/services/[^/\s\"'`}]+"),
+    ),
+    (
+        "inspect_template",
+        re.compile(r"projects/[^/\s\"'`}]+(?:/locations/[^/\s\"'`}]+)?/"
+                   r"inspectTemplates/[^/\s\"'`}]+"),
+    ),
+    (
+        "deidentify_template",
+        re.compile(r"projects/[^/\s\"'`}]+(?:/locations/[^/\s\"'`}]+)?/"
+                   r"deidentifyTemplates/[^/\s\"'`}]+"),
+    ),
+)
 
 
 def expand_env_vars(value: str) -> str:
@@ -288,29 +335,52 @@ def extract_external_references(
         app.get("name", "") for app in bundle.ces_apps if app.get("name")
     }
 
-    all_resources: list[dict[str, Any]] = [
-        *bundle.profiles,
-        *bundle.companion_agents,
-        *bundle.workflows,
-        *bundle.generators,
-        *bundle.tools,
-        *(kb.knowledge_base for kb in bundle.knowledge_bases),
-        *(doc for kb in bundle.knowledge_bases for doc in kb.documents),
+    all_resources: list[tuple[str, Any, bool]] = [
+        (r.get("name") or get_display_name(r), r, False) for r in (
+            *bundle.profiles,
+            *bundle.companion_agents,
+            *bundle.workflows,
+            *bundle.generators,
+            *bundle.tools,
+            *(kb.knowledge_base for kb in bundle.knowledge_bases),
+            *(doc for kb in bundle.knowledge_bases for doc in kb.documents),
+        )
     ]
+    for app in bundle.ces_apps:
+        app_owner = app.get("name") or get_display_name(app)
+        app_nodes: list[Any] = [
+            *(app.get("tools") or []),
+            *(app.get("toolsets") or []),
+        ]
+        for _, parsed_json in _iter_ces_archive_json(app.get("appContent", "")):
+            app_nodes.append(parsed_json)
+        for node in app_nodes:
+            all_resources.append((app_owner, node, True))
 
     seen: set[tuple[str, str, str]] = set()
     refs: list[ExternalReference] = []
 
-    for res in all_resources:
-        owner = res.get("name") or get_display_name(res)
+    for owner, res, from_ces_app in all_resources:
         for field_path, val in _walk_strings(res):
             if field_path == "name":
                 continue
             candidates: list[tuple[Optional[str], str]] = []
+            matched_whole = False
             if not _INTERNAL_DF_RE.match(val):
                 kind = _classify_reference(val)
                 if kind is not None:
                     candidates.append((kind, val))
+                    matched_whole = True
+            if not matched_whole:
+                covered_spans: list[tuple[int, int]] = []
+                for emb_kind, emb_pat in _EMBEDDED_REF_PATTERNS:
+                    for m in emb_pat.finditer(val):
+                        span = m.span()
+                        if any(s <= span[0] and span[1] <= e
+                               for s, e in covered_spans):
+                            continue
+                        covered_spans.append(span)
+                        candidates.append((emb_kind, m.group(0)))
             for raw_tag in _INLINE_TOOL_TAG_RE.findall(val):
                 tag_ref = raw_tag.strip()
                 if not tag_ref:
@@ -322,6 +392,10 @@ def extract_external_references(
                 if kind is None:
                     continue
                 if kind == "ces_app" and target_val in bundled_ces_apps:
+                    continue
+                if (from_ces_app and
+                        kind in ("ces_tool", "ces_toolset") and "/".join(
+                            target_val.split("/")[:6]) in bundled_ces_apps):
                     continue
                 key = (kind, target_val, owner)
                 if key in seen:
@@ -940,6 +1014,43 @@ def detect_preflight_warnings(
                      "explicit mapping in mapping.json; auto-rewritten to "
                      f"'{target_ref}'. Verify it exists in '{target_project}'."
                     ),
+                ))
+
+        if ref.kind in ("secret", "secret_version"):
+            warnings.append(
+                BundleWarning(
+                    severity="warning",
+                    resource_name=ref.referenced_by,
+                    code="SECRET_MANAGER_IAM_CHECK",
+                    message=(
+                        f"Secret reference '{target_ref}' requires "
+                        "'roles/secretmanager.secretAccessor' for the target "
+                        f"CES service agent in '{target_project}' "
+                        "(service-<project_number>@gcp-sa-ces."
+                        "iam.gserviceaccount.com)."),
+                ))
+        elif ref.kind == "service_directory" and src_project != target_project:
+            warnings.append(
+                BundleWarning(
+                    severity="warning",
+                    resource_name=ref.referenced_by,
+                    code="SERVICE_DIRECTORY_IAM_CHECK",
+                    message=(
+                        f"Service Directory endpoint '{target_ref}' may "
+                        "require 'roles/servicedirectory.pscAuthorizedService' "
+                        f"for the target CES service agent in "
+                        f"'{target_project}' on the VPC host project."),
+                ))
+        elif ref.kind in ("inspect_template", "deidentify_template"):
+            warnings.append(
+                BundleWarning(
+                    severity="warning",
+                    resource_name=ref.referenced_by,
+                    code="DLP_TEMPLATE_CHECK",
+                    message=(
+                        f"DLP template '{target_ref}' must exist and remain "
+                        f"accessible in '{target_project}' (stale or deleted "
+                        "templates break content redaction)."),
                 ))
 
     # 4. Check for non-portable SuggestionFeature types on profiles

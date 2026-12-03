@@ -185,6 +185,7 @@ Terminal step (`actions` and `transitions` must both be empty).
 ## 4. Transition Condition Rules
 
 - Each step may have **at most one** unconditional fallback transition (omitted `condition`).
-- Console-compatible `variableCondition` expressions support up to **3 clauses** joined by uppercase `AND` or `OR`, without parentheses `()`, and without word operators (`contains`, `startswith`, `endswith`, `in`, `like`, `matches`, `is`).
+- Console-compatible `variableCondition` expressions support up to **3 clauses** joined by `AND` or `OR` (or `&&` / `||`), without grouping parentheses `()` (balanced `(...)` grouping is supported by the backend parser and flagged as a Console-compatibility warning), and without infix word operators (`contains`, `startswith`, `endswith`, `in`, `like`, `matches`, `is`).
+- String method predicates `var.contains('...')`, `var.startsWith('...')`, and `var.endsWith('...')` are supported on `stringType` variables.
 - Numeric comparisons (`>`, `>=`, `<`, `<=`) are supported on `numberType` variables; `=` / `!=` (and `==` in API payloads) work across variable types.
 - Plain English conditions without operator characters (`=`, `<`, `>`) or forbidden word operators are also placed in `variableCondition` for LLM-evaluated branching.

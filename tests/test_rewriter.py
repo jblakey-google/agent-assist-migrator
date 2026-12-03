@@ -440,3 +440,73 @@ def test_diff_canonical_resources_ignores_default_shared_silent_thinking(
     assert diff_canonical_resources(desired, custom_target) == [
         "agentCoachingContext.sharedSilentThinking"
     ]
+
+
+def test_secret_manager_service_dir_and_dlp_template_preflight() -> None:
+    import base64
+    import io
+    import json
+    import zipfile
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr(
+            "tools/knowledge_api.json",
+            json.dumps({
+                "openApiTool": {
+                    "name": "knowledge_api",
+                    "apiAuthentication": {
+                        "apiKeyConfig": {
+                            "apiKeySecretVersion":
+                                "projects/dev-proj/secrets/api-key/versions/latest"
+                        }
+                    },
+                    "serviceDirectoryConfig": {
+                        "service":
+                            "projects/dev-proj/locations/us/namespaces/ns1/services/svc1"
+                    },
+                }
+            }),
+        )
+
+    bundle = ConfigBundle(
+        manifest=BundleManifest(source_project="dev-proj",
+                                source_location="us"),
+        profiles=[{
+            "name":
+                "projects/dev-proj/locations/us/conversationProfiles/p1",
+            "securitySettings":
+                "projects/dev-proj/locations/us/securitySettings/sec1",
+            "inspectTemplate":
+                "projects/dev-proj/locations/us/inspectTemplates/dlp-insp",
+        }],
+        ces_apps=[{
+            "name": "projects/dev-proj/locations/us/apps/app1",
+            "appContent": base64.b64encode(zbuf.getvalue()).decode("ascii"),
+        }],
+    )
+
+    refs = extract_external_references(
+        bundle,
+        target_project="prod-proj",
+        target_location="northamerica-northeast1",
+    )
+    by_kind = {r.kind: r for r in refs}
+    assert "secret_version" in by_kind
+    assert "secret" not in by_kind
+    assert (by_kind["secret_version"].suggested_target ==
+            "projects/prod-proj/secrets/api-key/versions/latest")
+    assert "service_directory" in by_kind
+    assert "inspect_template" in by_kind
+
+    warnings = detect_preflight_warnings(
+        bundle,
+        target_project="prod-proj",
+        target_location="northamerica-northeast1",
+    )
+    codes = {w.code for w in warnings}
+    assert {
+        "SECRET_MANAGER_IAM_CHECK",
+        "SERVICE_DIRECTORY_IAM_CHECK",
+        "DLP_TEMPLATE_CHECK",
+    }.issubset(codes)

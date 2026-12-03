@@ -296,3 +296,62 @@ def test_cli_workflow_validate_and_import_batch(
     attached = [s["workflow"] for s in ca["companionAgentWorkflowSpecs"]]
     assert expected_child in attached
     assert expected_parent in attached
+
+
+def test_validate_string_method_conditions_grouping_and_empty_tool_spec(
+) -> None:
+    wf = _valid_workflow()
+    wf["steps"][0]["transitions"] = [
+        {
+            "targetStepId": "check_status",
+            "condition": {
+                "variableCondition":
+                    "order_id.startsWith('ORD') AND order_id.contains('42')"
+            },
+        },
+        {
+            "targetStepId": "done",
+            "condition": {
+                "variableCondition": "order_id.endsWith('99')"
+            },
+        },
+    ]
+    report = validate_workflow(wf)
+    assert report.is_valid
+    assert not report.issues
+
+    # Grouping parentheses warn for Console compatibility without failing.
+    wf["steps"][0]["transitions"][0]["condition"]["variableCondition"] = (
+        "(order_id = '1' OR order_id.contains('42'))")
+    grouped = validate_workflow(wf)
+    assert grouped.is_valid
+    assert {i.code for i in grouped.warnings} == {"PARENS_IN_CONDITION"}
+
+    # Unbalanced parens fail closed; empty cesToolSpec warns.
+    wf["steps"][0]["transitions"][0]["condition"]["variableCondition"] = (
+        "(order_id = '1'")
+    wf["steps"].insert(
+        2,
+        {
+            "id": "call_api",
+            "type": "SYSTEM_ACTION",
+            "actions": [{
+                "systemAction": {
+                    "cesToolSpec": {
+                        "cesTool": ""
+                    },
+                    "displayDetails": {
+                        "content": "Call API"
+                    },
+                }
+            }],
+            "transitions": [{
+                "targetStepId": "done"
+            }],
+        },
+    )
+    wf["steps"][1]["transitions"] = [{"targetStepId": "call_api"}]
+    bad_report = validate_workflow(wf)
+    assert not bad_report.is_valid
+    assert "UNBALANCED_CONDITION_PARENS" in {i.code for i in bad_report.errors}
+    assert "MISSING_CES_TOOL_BINDING" in {i.code for i in bad_report.warnings}

@@ -12,11 +12,15 @@ _MAX_CONDITION_CLAUSES = 3
 
 _WORKFLOW_RESOURCE_RE = re.compile(
     r"^projects/([^/]+)/locations/([^/]+)/companionAgentWorkflows/([^/]+)$")
-_LOGICAL_SPLIT_RE = re.compile(r"\s+(?:AND|OR)\s+")
+_LOGICAL_SPLIT_RE = re.compile(r"\s+(?:AND|OR)\s+|\s*(?:&&|\|\|)\s*",
+                               re.IGNORECASE)
 _FORBIDDEN_WORD_OP_RE = re.compile(
     r"\b(?:contains|startswith|endswith|in|like|matches|is)\b",
     re.IGNORECASE,
 )
+_STRING_METHOD_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_.-]*)\."
+    r"(contains|startsWith|endsWith)\(\s*(.+?)\s*\)\s*$")
 _COMPARE_CLAUSE_RE = re.compile(
     r"^\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*(==|!=|>=|<=|=|>|<)\s*(.+?)\s*$")
 
@@ -155,6 +159,45 @@ def _validate_variable(
             )
 
 
+def _has_balanced_parens(expr: str) -> bool:
+    """Checks parenthesis balance outside quoted string literals."""
+    depth = 0
+    quote: Optional[str] = None
+    escaped = False
+    for ch in expr:
+        if escaped:
+            escaped = False
+            continue
+        if quote:
+            if ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0 and quote is None
+
+
+def _strip_outer_grouping_parens(clause: str) -> tuple[str, bool]:
+    """Strips balanced outer grouping parentheses while keeping method calls."""
+    text = clause.strip()
+    had_grouping = False
+    while text.startswith("(") and text.endswith(")"):
+        candidate = text[1:-1].strip()
+        if not _has_balanced_parens(candidate):
+            break
+        had_grouping = True
+        text = candidate
+    return text, had_grouping
+
+
 def _validate_condition(
     cond_obj: Any,
     wf_label: str,
@@ -198,8 +241,12 @@ def _validate_condition(
             )
         return
 
-    # Plain natural-language condition without comparison operators
-    if not any(ch in expr for ch in ("=", "<", ">", "!")):
+    has_structured_token = (
+        any(ch in expr for ch in ("=", "<", ">", "!")) or
+        bool(_LOGICAL_SPLIT_RE.search(expr)) or
+        any(m in expr for m in (".contains(", ".startsWith(", ".endsWith(")))
+    # Plain natural-language condition without structured condition tokens.
+    if not has_structured_token:
         if _FORBIDDEN_WORD_OP_RE.search(expr):
             _add(
                 issues,
@@ -212,23 +259,13 @@ def _validate_condition(
             )
         return
 
-    if "(" in expr or ")" in expr:
-        _add(
-            issues,
-            "warning",
-            "PARENS_IN_CONDITION",
-            f"Condition {expr!r} contains parentheses which Console "
-            "condition editor does not support.",
-            wf_label,
-            step_id,
-        )
-    if _FORBIDDEN_WORD_OP_RE.search(expr):
+    if not _has_balanced_parens(expr):
         _add(
             issues,
             "error",
-            "FORBIDDEN_CONDITION_OPERATOR",
-            f"Condition {expr!r} uses an unsupported word operator "
-            "(contains/startswith/endswith/in/like/matches/is).",
+            "UNBALANCED_CONDITION_PARENS",
+            f"Condition {expr!r} has unbalanced parentheses or unclosed "
+            "quotes.",
             wf_label,
             step_id,
         )
@@ -246,7 +283,60 @@ def _validate_condition(
             step_id,
         )
 
-    for clause in clauses:
+    saw_grouping_parens = False
+    for raw_clause in clauses:
+        clause, had_grouping = _strip_outer_grouping_parens(raw_clause)
+        if had_grouping:
+            saw_grouping_parens = True
+        while clause.startswith("(") and not _has_balanced_parens(clause):
+            saw_grouping_parens = True
+            clause = clause[1:].strip()
+        while clause.endswith(")") and not _has_balanced_parens(clause):
+            saw_grouping_parens = True
+            clause = clause[:-1].strip()
+
+        method_match = _STRING_METHOD_RE.match(clause)
+        if method_match:
+            var_name, method_name, arg = method_match.groups()
+            if not arg or (arg[0] in ("'", '"') and
+                           (len(arg) < 2 or arg[-1] != arg[0])):
+                _add(
+                    issues,
+                    "error",
+                    "INVALID_CONDITION_SYNTAX",
+                    f"Malformed string method argument in {clause!r} "
+                    f"(step {step_id!r}).",
+                    wf_label,
+                    step_id,
+                )
+                continue
+            base_var = var_name.split(".")[0]
+            vtype = var_types.get(base_var)
+            if vtype and vtype != "stringType":
+                _add(
+                    issues,
+                    "warning",
+                    "NON_STRING_METHOD_OPERATOR",
+                    f"String method '.{method_name}()' on non-string variable "
+                    f"{var_name!r} may not match runtime value.",
+                    wf_label,
+                    step_id,
+                )
+            continue
+
+        if _FORBIDDEN_WORD_OP_RE.search(clause):
+            _add(
+                issues,
+                "error",
+                "FORBIDDEN_CONDITION_OPERATOR",
+                f"Condition {expr!r} uses an unsupported word operator "
+                "(use .contains()/startsWith()/endsWith() instead of infix "
+                "word operators).",
+                wf_label,
+                step_id,
+            )
+            continue
+
         match = _COMPARE_CLAUSE_RE.match(clause)
         if not match:
             _add(
@@ -271,6 +361,17 @@ def _validate_condition(
                 wf_label,
                 step_id,
             )
+
+    if saw_grouping_parens:
+        _add(
+            issues,
+            "warning",
+            "PARENS_IN_CONDITION",
+            f"Condition {expr!r} uses grouping parentheses which Console "
+            "condition editor may not render cleanly.",
+            wf_label,
+            step_id,
+        )
 
 
 def _validate_step_action(
@@ -423,16 +524,27 @@ def _validate_step_action(
                      "SYSTEM_ACTION step requires 'systemAction'.", wf_label,
                      step_id)
                 continue
-            has_tool = bool(
-                _pick(sa, "cesToolSpec", "ces_tool_spec", "toolsetTool",
-                      "toolset_tool", "cesToolsetSpec", "ces_toolset_spec",
-                      "tool"))
+            ces_tool_spec = _pick(sa, "cesToolSpec", "ces_tool_spec")
+            ces_toolset_spec = _pick(sa, "cesToolsetSpec", "ces_toolset_spec",
+                                     "toolsetTool", "toolset_tool")
+            legacy_tool = _pick(sa, "tool")
+            has_tool = False
+            if isinstance(ces_tool_spec, dict) and str(
+                    _pick(ces_tool_spec, "cesTool", "ces_tool") or "").strip():
+                has_tool = True
+            elif isinstance(ces_toolset_spec, dict) and str(
+                    _pick(ces_toolset_spec, "cesToolset", "ces_toolset",
+                          "toolset", "toolId", "tool_id") or "").strip():
+                has_tool = True
+            elif isinstance(legacy_tool, str) and legacy_tool.strip():
+                has_tool = True
             if not has_tool:
                 _add(
                     issues,
                     "warning",
                     "MISSING_CES_TOOL_BINDING",
-                    "SYSTEM_ACTION step has no cesToolSpec / toolsetTool.",
+                    "SYSTEM_ACTION step has missing or unconfigured "
+                    "cesToolSpec / toolsetTool.",
                     wf_label,
                     step_id,
                 )

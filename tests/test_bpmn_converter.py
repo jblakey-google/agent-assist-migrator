@@ -315,3 +315,53 @@ def test_repo_bpmn_examples_convert_and_validate_cleanly(
     assert any(s["id"] == "task_pay_subflow__task_collections"
                for s in en_billing["steps"])
     assert any(s["type"] == "SYSTEM_ACTION" for s in en_billing["steps"])
+
+
+def test_convert_bpmn_translates_js_string_and_numeric_conditions(
+    tmp_path: Path,) -> None:
+    xml_path = tmp_path / "str_conds.xml"
+    xml_path.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_Str" name="String Cond Flow">
+    <bpmn:startEvent id="start_1" />
+    <bpmn:task id="task_ask" name="Collect Account" type="multi">
+      <bpmn:stepQuestionEn><![CDATA[Ask account code and count.]]></bpmn:stepQuestionEn>
+      <bpmn:stepSignalsEn><![CDATA[<p id='pro'>Pro</p><p id='std'>Standard</p>]]></bpmn:stepSignalsEn>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw_1" />
+    <bpmn:task id="t_a" name="Path A" type="info">
+      <bpmn:stepBodyEn><![CDATA[Handle path A.]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:task id="t_b" name="Path B" type="info">
+      <bpmn:stepBodyEn><![CDATA[Handle path B.]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:task id="t_c" name="Path C" type="info">
+      <bpmn:stepBodyEn><![CDATA[Handle path C.]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:endEvent id="end_1" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start_1" targetRef="task_ask" />
+    <bpmn:sequenceFlow id="f2" sourceRef="task_ask" targetRef="gw_1" />
+    <bpmn:sequenceFlow id="f3" sourceRef="gw_1" targetRef="t_a" condition="tw.local.plan.includes(%22Pro%22)%20%26%26%20tw.local.count%20%3E%3D%202" />
+    <bpmn:sequenceFlow id="f4" sourceRef="gw_1" targetRef="t_b" condition="tw.local.code.startsWith(%22QC%22)%20%7C%7C%20tw.local.plan.indexOf(%22VIP%22)%20!%3D%20-1" />
+    <bpmn:sequenceFlow id="f5" sourceRef="gw_1" targetRef="t_c" condition="tw.local.code.endsWith(%2201%22)" />
+    <bpmn:sequenceFlow id="f6" sourceRef="gw_1" targetRef="end_1" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="f7" sourceRef="t_a" targetRef="end_1" />
+    <bpmn:sequenceFlow id="f8" sourceRef="t_b" targetRef="end_1" />
+    <bpmn:sequenceFlow id="f9" sourceRef="t_c" targetRef="end_1" />
+  </bpmn:process>
+</bpmn:definitions>""",
+        encoding="utf-8",
+    )
+    wf, _ = convert_bpmn_file(xml_path, project_id="demo-proj")
+    report = validate_workflow(wf)
+    assert report.is_valid
+    assert not report.errors
+    ask_step = next(s for s in wf["steps"] if s["id"] == "task_ask")
+    conds = {
+        t["targetStepId"]: t.get("condition", {}).get("variableCondition")
+        for t in ask_step["transitions"]
+    }
+    assert conds["t_a"] == "plan.contains('Pro') AND count >= 2"
+    assert conds["t_b"] == "code.startsWith('QC') OR plan.contains('VIP')"
+    assert conds["t_c"] == "code.endsWith('01')"
