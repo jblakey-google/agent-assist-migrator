@@ -725,3 +725,65 @@ def test_ces_tool_patch_and_rollback_restore_updates(
     # Newly created downstream resources were deleted in reverse order
     assert ("projects/prod-proj/locations/us/tools/tool-billing"
             not in fake_store.resources)
+
+
+def test_tool_patch_excludes_action_confirmation_and_kb_ignores_search_info(
+    fake_store: FakeCloudStore,) -> None:
+    from agent_assist_migrator.importer import _patch_resource
+
+    captured_masks: list[list[str]] = []
+    dst = _make_client(fake_store, "prod-proj")
+    orig_patch = dst.patch_tool
+
+    def spy_patch(name_or_id: str,
+                  payload: dict,
+                  update_mask: list[str] | None = None) -> dict:
+        captured_masks.append(list(update_mask or []))
+        return orig_patch(name_or_id, payload, update_mask=update_mask)
+
+    dst.patch_tool = spy_patch  # type: ignore[method-assign]
+    fake_store.resources["projects/prod-proj/locations/us/tools/t1"] = {
+        "name": "projects/prod-proj/locations/us/tools/t1",
+        "displayName": "T1",
+    }
+    _patch_resource(
+        dst,
+        ResourceType.TOOL,
+        "projects/prod-proj/locations/us/tools/t1",
+        {
+            "displayName": "T1-new",
+            "toolKey": "t1",
+            "actionConfirmationRequirement": {
+                "op": "REQUIRED"
+            },
+        },
+    )
+    assert captured_masks == [["displayName", "toolKey"]]
+
+    # Verify extractiveSearchInfo on target KB Document does not cause UPDATE
+    src = _make_client(fake_store, "dev-proj")
+    doc_key = next(k for k in fake_store.resources
+                   if k.startswith("projects/dev-proj/") and "/documents/" in k)
+    fake_store.resources[
+        "projects/prod-proj/locations/us/knowledgeBases/kb-dst"] = {
+            "name": "projects/prod-proj/locations/us/knowledgeBases/kb-dst",
+            "displayName": "Sample KB",
+        }
+    fake_store.resources[
+        "projects/prod-proj/locations/us/knowledgeBases/kb-dst/documents/d1"] = {
+            "name":
+                "projects/prod-proj/locations/us/knowledgeBases/kb-dst/documents/d1",
+            "displayName":
+                "Sample FAQ",
+            "mimeType":
+                "text/plain",
+            "knowledgeTypes": ["EXTRACTIVE_QA"],
+            "contentUri":
+                "gs://dev-proj-kb/faq.txt",
+            "extractiveSearchInfo": {},
+        }
+    bundle = export_bundle(src, profiles=["prof-en-1"])
+    id_map = import_bundle(bundle, dst)
+    assert not any(e["type"] == "document" and e["operation"] == "UPDATE"
+                   for e in id_map.applied)
+    assert doc_key in fake_store.resources

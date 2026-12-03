@@ -93,7 +93,9 @@ def _patch_resource(
                                            payload,
                                            update_mask=mask)
     if rtype == ResourceType.TOOL:
-        return client.patch_tool(target_name, payload, update_mask=mask)
+        # Dialogflow rejects actionConfirmationRequirement in Tool updateMask.
+        tool_mask = [m for m in mask if m != "actionConfirmationRequirement"]
+        return client.patch_tool(target_name, payload, update_mask=tool_mask)
     if rtype == ResourceType.COMPANION_AGENT_WORKFLOW:
         return client.patch_workflow(target_name, payload, update_mask=mask)
     if rtype == ResourceType.GENERATOR:

@@ -126,6 +126,8 @@ def save_bundle(bundle: ConfigBundle, output_path: Path) -> Path:
     for dirname, items in sections:
         sec_dir = output_path / dirname
         sec_dir.mkdir(parents=True, exist_ok=True)
+        for stale in sec_dir.glob("*.json"):
+            stale.unlink()
         for idx, item in enumerate(items):
             slug = format_resource_slug(item) or f"item-{idx}"
             target_file = sec_dir / f"{slug}.json"
@@ -135,6 +137,8 @@ def save_bundle(bundle: ConfigBundle, output_path: Path) -> Path:
 
     kb_dir = output_path / "knowledge_bases"
     kb_dir.mkdir(parents=True, exist_ok=True)
+    for stale in kb_dir.glob("*.json"):
+        stale.unlink()
     for idx, entry in enumerate(bundle.knowledge_bases):
         slug = format_resource_slug(entry.knowledge_base) or f"kb-{idx}"
         _write_json(

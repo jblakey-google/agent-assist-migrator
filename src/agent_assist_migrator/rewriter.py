@@ -35,6 +35,7 @@ READ_ONLY_FIELDS: frozenset[str] = frozenset({
     "duplicateCheckResult",
     "state",
     "latestReloadStatus",
+    "extractiveSearchInfo",
     "etag",
     "projectNumber",
 })

@@ -491,7 +491,6 @@ def convert_bpmn_file(
             spec: dict[str, Any] = {
                 "confirmationRequirement": "NOT_REQUIRED",
                 "proactiveEnabled": True,
-                "reactiveEnabled": False,
             }
             if override.get("ces_tool"):
                 spec["cesTool"] = override["ces_tool"]
@@ -591,7 +590,7 @@ def convert_bpmn_file(
                     "name": var_name,
                     "description": f"{t_name}. Options: {opt_desc}",
                     "enumType": {
-                        "enumValues": enum_vals
+                        "values": enum_vals
                     },
                 }
             else:

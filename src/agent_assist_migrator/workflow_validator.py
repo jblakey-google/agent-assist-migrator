@@ -142,14 +142,14 @@ def _validate_variable(
         var_types[name] = vtype
     if vtype == "enumType":
         enum_cfg = _pick(var_obj, "enumType", "enum_type")
-        values = (_pick(enum_cfg, "enumValues", "enum_values", "values")
+        values = (_pick(enum_cfg, "values", "enumValues", "enum_values")
                   if isinstance(enum_cfg, dict) else None)
         if not isinstance(values, list) or not values:
             _add(
                 issues,
                 "warning",
                 "EMPTY_ENUM_VALUES",
-                f"Enum variable {vlabel!r} has no enumValues.",
+                f"Enum variable {vlabel!r} has no enum values.",
                 wf_label,
                 step_id,
             )

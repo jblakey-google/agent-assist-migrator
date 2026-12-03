@@ -135,3 +135,13 @@ def test_generate_mapping_template() -> None:
             "projects/prod-proj/locations/northamerica-northeast1/apps/ces1")
     tool_key = "projects/dev-proj/locations/northamerica-northeast1/tools/tool1"
     assert tool_key in tpl["secret_overrides"]
+
+
+def test_save_bundle_directory_replaces_stale_files(tmp_path: Path) -> None:
+    bundle = _sample_bundle()
+    out_dir = tmp_path / "bundle_dir"
+    save_bundle(bundle, out_dir)
+    save_bundle(bundle, out_dir)
+    reloaded = load_bundle(out_dir)
+    assert len(reloaded.profiles) == len(bundle.profiles)
+    assert len(reloaded.tools) == len(bundle.tools)

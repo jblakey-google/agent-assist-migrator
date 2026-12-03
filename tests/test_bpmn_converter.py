@@ -286,3 +286,6 @@ def test_compound_and_mixed_conditions_validate_cleanly(tmp_path: Path) -> None:
     assert to_no["condition"]["variableCondition"] == (
         "task_ask_choice = 'n' AND route = 'transfer' OR "
         "task_ask_choice = 'n'")
+    ask_var = ask_step["actions"][0]["humanAgentAction"][
+        "informationCollectionAction"]["variables"][0]
+    assert ask_var["enumType"]["values"] == ["y", "n"]

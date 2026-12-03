@@ -28,7 +28,7 @@ Every variable declared in `informationCollectionAction.variables`, `manualExter
   - `"stringType": {}`
   - `"numberType": {}`
   - `"booleanType": {}`
-  - `"enumType": {"enumValues": ["OPT_A", "OPT_B"]}`
+  - `"enumType": {"values": ["OPT_A", "OPT_B"]}`
 
 ## 3. Step Types & Canonical Examples
 
