@@ -1,0 +1,17 @@
+{
+  "_comment": "Sample tool_map.json mapping recurring BPMN tasks to CES tools or action='drop'.",
+  "Initialize Session Variables": {
+    "action": "drop"
+  },
+  "Account Balance Lookup": {
+    "ces_tool": "projects/YOUR_PROJECT/locations/us/apps/YOUR_CES_APP/tools/lookup_account_balance",
+    "display_details": "Retrieve current account balance, due date, and payment status.",
+    "output_variables": [
+      {
+        "name": "account_balance_result",
+        "type": "stringType",
+        "description": "Account balance lookup JSON payload."
+      }
+    ]
+  }
+}

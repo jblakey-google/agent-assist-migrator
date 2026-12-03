@@ -1,0 +1,18 @@
+{
+  "_comment": "Sample mapping.json for promoting an exported bundle to a target environment. Use ${ENV_VAR} placeholders for secrets.",
+  "resource_map": {
+    "projects/my-dev-project/topics/aa-events": "projects/my-staging-project/topics/aa-events",
+    "projects/my-dev-project/topics/aa-suggestions": "projects/my-staging-project/topics/aa-suggestions"
+  },
+  "ces_app_map": {
+    "projects/my-dev-project/locations/us/apps/dev-companion-app": "projects/my-staging-project/locations/us/apps/staging-companion-app"
+  },
+  "string_replacements": {
+    "https://api.dev.example.com": "https://api.staging.example.com"
+  },
+  "secret_overrides": {
+    "projects/my-dev-project/locations/global/tools/customer-accounts-api": {
+      "openApiSpec.authentication.apiKeyConfig.apiKey": "${STAGING_ACCOUNTS_API_KEY}"
+    }
+  }
+}

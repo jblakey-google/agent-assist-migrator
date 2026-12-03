@@ -80,6 +80,27 @@ For teams migrating legacy contact-center procedures into Agent Assist Companion
    ```
 4. **Promote `dev → staging → prod`** using `export` → `init-map` → `plan --strict-refs` → `import --plan-file` → `diff` (and `rollback --restore-updates` if needed).
 
+### Try the Included Samples (`examples/`)
+
+The repository includes sanitized bilingual BPMN fixtures ([examples/bpmn-call-flows/](examples/bpmn-call-flows/)) and a starter environment map ([examples/cross-project-bundle/mapping.example.json](examples/cross-project-bundle/mapping.example.json)) you can run offline with zero GCP credentials:
+
+```bash
+# 1. Discover recurring tasks in the sample BPMN XMLs
+agent-assist-migrator convert-bpmn examples/bpmn-call-flows \
+  --init-tool-map /tmp/sample_tool_map.json
+
+# 2. Convert both EN & FR workflows, map CES tools, and unfurl the payment subflow inline
+agent-assist-migrator convert-bpmn examples/bpmn-call-flows \
+  --out /tmp/sample_workflows \
+  --project my-dev-project \
+  --lang both \
+  --tool-map examples/bpmn-call-flows/tool_map.json \
+  --inline-subflows
+
+# 3. Validate the generated CompanionAgentWorkflow JSON files
+agent-assist-migrator workflow validate /tmp/sample_workflows
+```
+
 ---
 
 ## Quickstart Workflows

@@ -289,3 +289,29 @@ def test_compound_and_mixed_conditions_validate_cleanly(tmp_path: Path) -> None:
     ask_var = ask_step["actions"][0]["humanAgentAction"][
         "informationCollectionAction"]["variables"][0]
     assert ask_var["enumType"]["values"] == ["y", "n"]
+
+
+def test_repo_bpmn_examples_convert_and_validate_cleanly(
+    tmp_path: Path,) -> None:
+    examples_dir = Path(__file__).resolve().parent.parent / "examples" / (
+        "bpmn-call-flows")
+    out_dir = tmp_path / "examples_out"
+    assert (main([
+        "convert-bpmn",
+        str(examples_dir),
+        "--out",
+        str(out_dir),
+        "--project",
+        "example-dev-project",
+        "--lang",
+        "both",
+        "--tool-map",
+        str(examples_dir / "tool_map.json"),
+        "--inline-subflows",
+    ]) == 0)
+    assert main(["workflow", "validate", str(out_dir)]) == 0
+    en_billing = json.loads(
+        (out_dir / "billing_balance_inquiry_en.json").read_text("utf-8"))
+    assert any(s["id"] == "task_pay_subflow__task_collections"
+               for s in en_billing["steps"])
+    assert any(s["type"] == "SYSTEM_ACTION" for s in en_billing["steps"])
