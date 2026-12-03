@@ -18,3 +18,4 @@ id_map.json
 TODO.md
 local_fixtures/
 *.xml
+!examples/**/*.xml

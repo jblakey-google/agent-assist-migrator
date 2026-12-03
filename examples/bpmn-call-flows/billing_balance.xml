@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_BillingBalance" name="Billing Balance Inquiry" processid="1.sample-billing-balance-0001" type="process">
+    <bpmn:startEvent id="start_1" />
+    <bpmn:task id="task_init" name="Initialize Session Variables" type="function" />
+    <bpmn:task id="task_verify" name="Verify Caller Identity" type="yesno">
+      <bpmn:stepQuestionEn><![CDATA[<p>Greet the caller and confirm their member ID and date of birth. Was identity verified?</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepQuestionFr><![CDATA[<p>Saluez l'appelant et confirmez son numéro de membre et sa date de naissance. L'identité a-t-elle été vérifiée?</p>]]></bpmn:stepQuestionFr>
+      <bpmn:stepSignalsEn><![CDATA[<p id='y'>1. Verified</p><p id='n'>2. Not Verified</p>]]></bpmn:stepSignalsEn>
+      <bpmn:stepSignalsFr><![CDATA[<p id='y'>1. Vérifié</p><p id='n'>2. Non vérifié</p>]]></bpmn:stepSignalsFr>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw_verify" />
+    <bpmn:task id="task_lookup" name="Account Balance Lookup" type="function">
+      <bpmn:stepBodyEn><![CDATA[<p>Retrieve the current account balance, due date, and recent payment status.</p>]]></bpmn:stepBodyEn>
+      <bpmn:stepBodyFr><![CDATA[<p>Récupérez le solde actuel du compte, la date d'échéance et l'état du dernier paiement.</p>]]></bpmn:stepBodyFr>
+    </bpmn:task>
+    <bpmn:task id="task_reason" name="Balance Inquiry Reason" type="multichoice">
+      <bpmn:stepQuestionEn><![CDATA[<p>Share the current balance and ask why the customer called today:</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepQuestionFr><![CDATA[<p>Communiquez le solde actuel et demandez la raison de l'appel :</p>]]></bpmn:stepQuestionFr>
+      <bpmn:stepSignalsEn><![CDATA[<p id='confirmBalance'>1. Confirm current balance</p><p id='missingBill'>2. Did not receive statement</p><p id='recentPayment'>3. Confirm recent payment</p>]]></bpmn:stepSignalsEn>
+      <bpmn:stepSignalsFr><![CDATA[<p id='confirmBalance'>1. Confirmer le solde actuel</p><p id='missingBill'>2. Relevé non reçu</p><p id='recentPayment'>3. Confirmer un paiement récent</p>]]></bpmn:stepSignalsFr>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw_reason" />
+    <bpmn:task id="task_ebill" name="Verify Paperless Billing Preferences" type="info">
+      <bpmn:stepBodyEn><![CDATA[<ul><li>Confirm the customer's email address on file.</li><li>Remind them statements are always available in the Self-Serve Portal.</li></ul>]]></bpmn:stepBodyEn>
+      <bpmn:stepBodyFr><![CDATA[<ul><li>Confirmez l'adresse courriel au dossier.</li><li>Rappelez que les relevés sont disponibles dans le portail libre-service.</li></ul>]]></bpmn:stepBodyFr>
+    </bpmn:task>
+    <bpmn:task id="task_offer_pay" name="Offer One-Time Payment" type="yesno">
+      <bpmn:stepQuestionEn><![CDATA[<p>Would the customer like to make a one-time payment today?</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepQuestionFr><![CDATA[<p>Le client souhaite-t-il effectuer un paiement unique aujourd'hui?</p>]]></bpmn:stepQuestionFr>
+      <bpmn:stepSignalsEn><![CDATA[<p id='y'>1. Yes</p><p id='n'>2. No</p>]]></bpmn:stepSignalsEn>
+      <bpmn:stepSignalsFr><![CDATA[<p id='y'>1. Oui</p><p id='n'>2. Non</p>]]></bpmn:stepSignalsFr>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw_pay" />
+    <bpmn:task id="task_pay_subflow" name="Process One-Time Payment" type="link" signalvalues="MS5zYW1wbGUtb25lLXRpbWUtcGF5bWVudC0wMDAy" />
+    <bpmn:task id="task_failed_auth" name="Failed Verification Wrap-Up" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Explain that account details cannot be shared without verification and offer to call back with account ID.</p>]]></bpmn:stepBodyEn>
+      <bpmn:stepBodyFr><![CDATA[<p>Expliquez que les renseignements du compte ne peuvent pas être communiqués sans vérification.</p>]]></bpmn:stepBodyFr>
+    </bpmn:task>
+    <bpmn:task id="task_wrap" name="Complete Call Closing" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Ask if there is anything else you can help with today and close the call politely.</p>]]></bpmn:stepBodyEn>
+      <bpmn:stepBodyFr><![CDATA[<p>Demandez s'il y a autre chose que vous pouvez faire aujourd'hui et terminez l'appel poliment.</p>]]></bpmn:stepBodyFr>
+    </bpmn:task>
+    <bpmn:endEvent id="end_1" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start_1" targetRef="task_init" />
+    <bpmn:sequenceFlow id="f2" sourceRef="task_init" targetRef="task_verify" />
+    <bpmn:sequenceFlow id="f3" sourceRef="task_verify" targetRef="gw_verify" />
+    <bpmn:sequenceFlow id="f4" sourceRef="gw_verify" targetRef="task_lookup" name="1.yes" condition="tw.local.answer%3D%3D%22y%22" />
+    <bpmn:sequenceFlow id="f5" sourceRef="gw_verify" targetRef="task_failed_auth" name="2.no" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="f6" sourceRef="task_lookup" targetRef="task_reason" />
+    <bpmn:sequenceFlow id="f7" sourceRef="task_reason" targetRef="gw_reason" />
+    <bpmn:sequenceFlow id="f8" sourceRef="gw_reason" targetRef="task_ebill" name="1.missingBill" condition="tw.local.answer%3D%3D%22missingBill%22" />
+    <bpmn:sequenceFlow id="f9" sourceRef="gw_reason" targetRef="task_offer_pay" name="2.default" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="f10" sourceRef="task_ebill" targetRef="task_offer_pay" />
+    <bpmn:sequenceFlow id="f11" sourceRef="task_offer_pay" targetRef="gw_pay" />
+    <bpmn:sequenceFlow id="f12" sourceRef="gw_pay" targetRef="task_pay_subflow" name="1.yes" condition="tw.local.answer%3D%3D%22y%22" />
+    <bpmn:sequenceFlow id="f13" sourceRef="gw_pay" targetRef="task_wrap" name="2.no" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="f14" sourceRef="task_pay_subflow" targetRef="task_wrap" />
+    <bpmn:sequenceFlow id="f15" sourceRef="task_failed_auth" targetRef="end_1" />
+    <bpmn:sequenceFlow id="f16" sourceRef="task_wrap" targetRef="end_1" />
+  </bpmn:process>
+</bpmn:definitions>

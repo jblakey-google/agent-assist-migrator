@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_OneTimePayment" name="One-Time Payment" processid="1.sample-one-time-payment-0002" type="process">
+    <bpmn:startEvent id="start_pay" />
+    <bpmn:task id="task_collections" name="Check Collections Status" type="yesno">
+      <bpmn:stepQuestionEn><![CDATA[<p>Is the account currently in collections treatment?</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepQuestionFr><![CDATA[<p>Le compte fait-il actuellement l'objet d'un suivi de recouvrement?</p>]]></bpmn:stepQuestionFr>
+      <bpmn:stepSignalsEn><![CDATA[<p id='y'>1. Yes</p><p id='n'>2. No</p>]]></bpmn:stepSignalsEn>
+      <bpmn:stepSignalsFr><![CDATA[<p id='y'>1. Oui</p><p id='n'>2. Non</p>]]></bpmn:stepSignalsFr>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw_collections" />
+    <bpmn:task id="task_transfer_collections" name="Transfer to Collections Desk" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Warm-transfer the caller to the Collections team to arrange payment.</p>]]></bpmn:stepBodyEn>
+      <bpmn:stepBodyFr><![CDATA[<p>Transférez l'appel au service de recouvrement pour organiser le paiement.</p>]]></bpmn:stepBodyFr>
+    </bpmn:task>
+    <bpmn:task id="task_pay_method" name="Select Payment Method" type="multichoice">
+      <bpmn:stepQuestionEn><![CDATA[<p>Which payment method does the customer want to use?</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepQuestionFr><![CDATA[<p>Quel mode de paiement le client souhaite-t-il utiliser?</p>]]></bpmn:stepQuestionFr>
+      <bpmn:stepSignalsEn><![CDATA[<p id='creditCard'>1. Credit Card</p><p id='debit'>2. Debit / Bank</p>]]></bpmn:stepSignalsEn>
+      <bpmn:stepSignalsFr><![CDATA[<p id='creditCard'>1. Carte de crédit</p><p id='debit'>2. Débit / Banque</p>]]></bpmn:stepSignalsFr>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw_method" />
+    <bpmn:task id="task_portal_pay" name="Guide Self-Serve Card Payment" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Direct the customer to complete their credit card payment in the Self-Serve Portal and confirm once submitted.</p>]]></bpmn:stepBodyEn>
+      <bpmn:stepBodyFr><![CDATA[<p>Invitez le client à effectuer son paiement par carte dans le portail libre-service.</p>]]></bpmn:stepBodyFr>
+    </bpmn:task>
+    <bpmn:task id="task_agent_pay" name="Capture Payment in Console" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Enter the payment amount in the Payment Console and read back the confirmation number and updated balance.</p>]]></bpmn:stepBodyEn>
+      <bpmn:stepBodyFr><![CDATA[<p>Saisissez le montant dans la console de paiement et confirmez le numéro de référence ainsi que le nouveau solde.</p>]]></bpmn:stepBodyFr>
+    </bpmn:task>
+    <bpmn:endEvent id="end_pay" />
+    <bpmn:sequenceFlow id="p1" sourceRef="start_pay" targetRef="task_collections" />
+    <bpmn:sequenceFlow id="p2" sourceRef="task_collections" targetRef="gw_collections" />
+    <bpmn:sequenceFlow id="p3" sourceRef="gw_collections" targetRef="task_transfer_collections" name="1.yes" condition="tw.local.answer%3D%3D%22y%22" />
+    <bpmn:sequenceFlow id="p4" sourceRef="gw_collections" targetRef="task_pay_method" name="2.no" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="p5" sourceRef="task_pay_method" targetRef="gw_method" />
+    <bpmn:sequenceFlow id="p6" sourceRef="gw_method" targetRef="task_portal_pay" name="1.creditCard" condition="tw.local.answer%3D%3D%22creditCard%22" />
+    <bpmn:sequenceFlow id="p7" sourceRef="gw_method" targetRef="task_agent_pay" name="2.debit" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="p8" sourceRef="task_transfer_collections" targetRef="end_pay" />
+    <bpmn:sequenceFlow id="p9" sourceRef="task_portal_pay" targetRef="end_pay" />
+    <bpmn:sequenceFlow id="p10" sourceRef="task_agent_pay" targetRef="end_pay" />
+  </bpmn:process>
+</bpmn:definitions>
