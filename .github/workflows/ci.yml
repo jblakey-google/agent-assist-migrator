@@ -33,6 +33,7 @@ jobs:
         run: |
           uv sync --dev
           uv run pytest -m "not integration" -v
+          uv run agent-assist-migrator --help
           uv run aa-migrate --help
 
       - name: Build package

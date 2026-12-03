@@ -28,6 +28,7 @@ Repository = "https://github.com/jblakey-google/agent-assist-migrator"
 Issues = "https://github.com/jblakey-google/agent-assist-migrator/issues"
 
 [project.scripts]
+agent-assist-migrator = "agent_assist_migrator.cli:main"
 aa-migrate = "agent_assist_migrator.cli:main"
 
 [dependency-groups]

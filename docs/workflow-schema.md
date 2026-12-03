@@ -1,9 +1,9 @@
 # Companion Agent Workflow JSON Schema Reference
 
-This document describes the structured JSON contract for Dialogflow `CompanionAgentWorkflow` (`v2beta1`) resources supported by `aa-migrate workflow validate` and `aa-migrate workflow import-batch`.
+This document describes the structured JSON contract for Dialogflow `CompanionAgentWorkflow` (`v2beta1`) resources supported by `agent-assist-migrator workflow validate` and `agent-assist-migrator workflow import-batch`.
 
 > [!NOTE]
-> Both camelCase (`displayName`, `rootStepId`, `targetStepId`) and proto snake_case (`display_name`, `root_step_id`, `target_step_id`) keys are accepted by `v2beta1` JSON endpoints and `aa-migrate workflow validate`. CamelCase is canonical for REST responses.
+> Both camelCase (`displayName`, `rootStepId`, `targetStepId`) and proto snake_case (`display_name`, `root_step_id`, `target_step_id`) keys are accepted by `v2beta1` JSON endpoints and `agent-assist-migrator workflow validate`. CamelCase is canonical for REST responses.
 
 ## 1. Top-Level Fields
 

@@ -1,6 +1,6 @@
 # Contributing to `agent-assist-migrator`
 
-Thank you for helping improve `aa-migrate`!
+Thank you for helping improve `agent-assist-migrator`!
 
 ## Development Setup
 

@@ -1,4 +1,4 @@
-"""Command-line interface for ``aa-migrate``."""
+"""Command-line interface for ``agent-assist-migrator``."""
 
 from __future__ import annotations
 
@@ -367,11 +367,10 @@ def _execute_plan_and_import(
         saved = json.loads(Path(plan_file).read_text(encoding="utf-8"))
         expected_fp = saved.get("plan_fingerprint", "")
         if not expected_fp or expected_fp != plan.fingerprint:
-            raise ValueError(
-                "Target drift detected: current plan fingerprint "
-                f"{plan.fingerprint!r} does not match saved plan "
-                f"{expected_fp!r} from '{plan_file}'. Re-run 'aa-migrate plan'."
-            )
+            raise ValueError("Target drift detected: current plan fingerprint "
+                             f"{plan.fingerprint!r} does not match saved plan "
+                             f"{expected_fp!r} from '{plan_file}'. "
+                             "Re-run 'agent-assist-migrator plan'.")
 
     if dry_run or plan.has_errors():
         _print_plan(plan, as_json=as_json)
@@ -831,9 +830,9 @@ def _cmd_convert_bpmn(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Constructs the top-level ``aa-migrate`` argument parser."""
+    """Constructs the top-level ``agent-assist-migrator`` argument parser."""
     parser = argparse.ArgumentParser(
-        prog="aa-migrate",
+        prog="agent-assist-migrator",
         description=(
             "Migrate Dialogflow Conversation Profiles, Companion Agents, "
             "Workflows, Generators, Tools, and Knowledge Bases across GCP "
@@ -1176,7 +1175,7 @@ def main(
     argv: Optional[list[str]] = None,
     client_builder: ClientBuilder = _default_client_builder,
 ) -> int:
-    """CLI entry point for ``aa-migrate``."""
+    """CLI entry point for ``agent-assist-migrator``."""
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
