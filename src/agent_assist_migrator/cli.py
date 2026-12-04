@@ -699,7 +699,11 @@ def _cmd_workflow_import_batch(
             tgt = entry.get("target", "")
             if (entry.get("type") == ResourceType.COMPANION_AGENT_WORKFLOW.value
                     and tgt and tgt not in existing_refs):
-                specs.append({"workflow": tgt})
+                specs.append({
+                    "workflow": tgt,
+                    "proactiveEnabled": True,
+                    "reactiveEnabled": False,
+                })
                 existing_refs.add(tgt)
         target_client.patch_companion_agent(
             ca.get("name", args.companion_agent),

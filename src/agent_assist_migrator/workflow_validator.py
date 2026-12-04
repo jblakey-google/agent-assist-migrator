@@ -23,6 +23,16 @@ _STRING_METHOD_RE = re.compile(
     r"(contains|startsWith|endsWith)\(\s*(.+?)\s*\)\s*$")
 _COMPARE_CLAUSE_RE = re.compile(
     r"^\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*(==|!=|>=|<=|=|>|<)\s*(.+?)\s*$")
+_BARE_BOOL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SUPPRESSION_HINT_RE = re.compile(
+    r"\b(?:greeting|goodbye|closing|acknowledg|hold|"
+    r"non-support|do not trigger)\b",
+    re.IGNORECASE,
+)
+_BROAD_CONDITION_RE = re.compile(
+    r"\b(?:after\s+(?:human\s+)?agent\s+has\s+spoken|every\s+turn|always)\b",
+    re.IGNORECASE,
+)
 
 _VAR_TYPE_KEYS = (
     ("stringType", "string_type"),
@@ -157,6 +167,22 @@ def _validate_variable(
                 wf_label,
                 step_id,
             )
+        else:
+            desc = str(_pick(var_obj, "description") or "")
+            missing_vals = [
+                str(v) for v in values if str(v) and str(v) not in desc
+            ]
+            if missing_vals:
+                _add(
+                    issues,
+                    "warning",
+                    "ENUM_VALUES_NOT_IN_DESCRIPTION",
+                    f"Enum variable {vlabel!r} is missing allowed value(s) "
+                    f"{missing_vals!r} in its description; Companion Agent "
+                    "only sends variable names and descriptions to the model.",
+                    wf_label,
+                    step_id,
+                )
 
 
 def _has_balanced_parens(expr: str) -> bool:
@@ -257,6 +283,17 @@ def _validate_condition(
                 wf_label,
                 step_id,
             )
+        elif _BARE_BOOL_IDENT_RE.fullmatch(expr):
+            expected_expr = f"{expr} = true"
+            _add(
+                issues,
+                "warning",
+                "BARE_BOOLEAN_CONDITION",
+                f"Bare boolean condition {expr!r} should be written "
+                f"explicitly as {expected_expr!r}.",
+                wf_label,
+                step_id,
+            )
         return
 
     if not _has_balanced_parens(expr):
@@ -312,7 +349,18 @@ def _validate_condition(
                 continue
             base_var = var_name.split(".")[0]
             vtype = var_types.get(base_var)
-            if vtype and vtype != "stringType":
+            if base_var not in var_types:
+                _add(
+                    issues,
+                    "warning",
+                    "UNDECLARED_TRANSITION_VARIABLE",
+                    f"Transition condition references variable {base_var!r} "
+                    "which is not declared in any workflow step variable or "
+                    "outputVariableMappings.",
+                    wf_label,
+                    step_id,
+                )
+            elif vtype and vtype != "stringType":
                 _add(
                     issues,
                     "warning",
@@ -351,7 +399,18 @@ def _validate_condition(
         var_name, op, _ = match.groups()
         base_var = var_name.split(".")[0]
         vtype = var_types.get(base_var)
-        if op in (">", ">=", "<", "<=") and vtype and vtype != "numberType":
+        if base_var not in var_types:
+            _add(
+                issues,
+                "warning",
+                "UNDECLARED_TRANSITION_VARIABLE",
+                f"Transition condition references variable {base_var!r} "
+                "which is not declared in any workflow step variable or "
+                "outputVariableMappings.",
+                wf_label,
+                step_id,
+            )
+        elif op in (">", ">=", "<", "<=") and vtype and vtype != "numberType":
             _add(
                 issues,
                 "warning",
@@ -532,10 +591,35 @@ def _validate_step_action(
             if isinstance(ces_tool_spec, dict) and str(
                     _pick(ces_tool_spec, "cesTool", "ces_tool") or "").strip():
                 has_tool = True
+                if _pick(ces_tool_spec, "proactiveEnabled",
+                         "proactive_enabled") is True:
+                    _add(
+                        issues,
+                        "warning",
+                        "PROACTIVE_WORKFLOW_TOOL",
+                        "Workflow SYSTEM_ACTION cesToolSpec sets "
+                        "proactiveEnabled=true; workflow-only tools should "
+                        "use proactiveEnabled=false, reactiveEnabled=true to "
+                        "avoid cross-branch triggering.",
+                        wf_label,
+                        step_id,
+                    )
             elif isinstance(ces_toolset_spec, dict) and str(
                     _pick(ces_toolset_spec, "cesToolset", "ces_toolset",
                           "toolset", "toolId", "tool_id") or "").strip():
                 has_tool = True
+                if _pick(ces_toolset_spec, "proactiveEnabled",
+                         "proactive_enabled") is True:
+                    _add(
+                        issues,
+                        "warning",
+                        "PROACTIVE_WORKFLOW_TOOL",
+                        "Workflow SYSTEM_ACTION toolsetTool sets "
+                        "proactiveEnabled=true; workflow-only tools should "
+                        "use proactiveEnabled=false, reactiveEnabled=true.",
+                        wf_label,
+                        step_id,
+                    )
             elif isinstance(legacy_tool, str) and legacy_tool.strip():
                 has_tool = True
             if not has_tool:
@@ -709,6 +793,17 @@ def validate_workflow(
                 wf_label,
                 sid,
             )
+        if (stype == "SYSTEM_ACTION" and transitions and default_count == 0):
+            _add(
+                issues,
+                "warning",
+                "MISSING_SYSTEM_ACTION_FALLBACK",
+                f"SYSTEM_ACTION step {sid!r} has conditional transitions "
+                "without an unconditional fallback transition; tool failures "
+                "may stall the workflow.",
+                wf_label,
+                sid,
+            )
 
     for sid, cond in pending_conditions:
         _validate_condition(cond, wf_label, sid, var_types, issues)
@@ -816,3 +911,107 @@ def validate_workflow_batch(
                     break
 
     return combined
+
+
+def _collect_workflow_bound_tools(workflows: list[dict[str, Any]]) -> set[str]:
+    """Extracts CES tool resource paths bound inside workflow SYSTEM_ACTIONs."""
+    bound: set[str] = set()
+    for wf in workflows:
+        for step in wf.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            for action in step.get("actions") or []:
+                if not isinstance(action, dict):
+                    continue
+                sa = _pick(action, "systemAction", "system_action")
+                if not isinstance(sa, dict):
+                    continue
+                cts = _pick(sa, "cesToolSpec", "ces_tool_spec")
+                if isinstance(cts, dict):
+                    tool_ref = str(_pick(cts, "cesTool", "ces_tool") or
+                                   "").strip()
+                    if tool_ref:
+                        bound.add(tool_ref)
+    return bound
+
+
+def validate_companion_agent(
+    companion_agent: dict[str, Any],
+    workflows: Optional[list[dict[str, Any]]] = None,
+) -> WorkflowValidationReport:
+    """Validates CompanionAgent tool, workflow, and guidance hygiene."""
+    issues: list[ValidationIssue] = []
+    ca_label = str(
+        _pick(companion_agent, "displayName", "display_name") or
+        companion_agent.get("name") or "<companion_agent>")
+
+    wf_bound_tools = _collect_workflow_bound_tools(workflows or [])
+
+    for spec in (_pick(companion_agent, "cesToolSpecs", "ces_tool_specs") or
+                 []):
+        if not isinstance(spec, dict):
+            continue
+        tool_ref = str(_pick(spec, "cesTool", "ces_tool") or "").strip()
+        if (tool_ref and tool_ref in wf_bound_tools and
+                _pick(spec, "proactiveEnabled", "proactive_enabled") is True):
+            _add(
+                issues,
+                "warning",
+                "PROACTIVE_WORKFLOW_TOOL",
+                f"Workflow-bound tool {tool_ref!r} has proactiveEnabled=true "
+                "in cesToolSpecs; set proactiveEnabled=false, "
+                "reactiveEnabled=true to prevent out-of-step triggering.",
+                ca_label,
+            )
+
+    for wf_spec in (_pick(companion_agent, "companionAgentWorkflowSpecs",
+                          "companion_agent_workflow_specs") or []):
+        if not isinstance(wf_spec, dict):
+            continue
+        wf_ref = str(wf_spec.get("workflow") or "").strip()
+        if _pick(wf_spec, "reactiveEnabled", "reactive_enabled") is True:
+            _add(
+                issues,
+                "warning",
+                "REACTIVE_WORKFLOW_SPEC",
+                f"Workflow spec {wf_ref!r} sets reactiveEnabled=true; keep "
+                "proactiveEnabled=true, reactiveEnabled=false to avoid "
+                "accidental workflow re-triggering.",
+                ca_label,
+            )
+
+    overarching = str(
+        _pick(companion_agent, "overarchingGuidance",
+              "overarching_guidance") or "").strip()
+    if not overarching or not _SUPPRESSION_HINT_RE.search(overarching):
+        _add(
+            issues,
+            "warning",
+            "MISSING_NON_SUPPORT_SUPPRESSION",
+            "overarchingGuidance does not include a non-support / "
+            "greeting-goodbye suppression rule; guidance or tools may "
+            "over-fire on low-signal turns.",
+            ca_label,
+        )
+
+    instructions = (_pick(companion_agent, "guidanceInstructions",
+                          "guidance_instructions") or [])
+    for instr in instructions:
+        if not isinstance(instr, dict):
+            continue
+        title = str(
+            _pick(instr, "displayName", "display_name", "title") or
+            "<guidance>")
+        cond = str(instr.get("condition") or "").strip()
+        if (cond and _BROAD_CONDITION_RE.search(cond) and
+                not _SUPPRESSION_HINT_RE.search(cond)):
+            _add(
+                issues,
+                "warning",
+                "BROAD_GUIDANCE_CONDITION",
+                f"Guidance {title!r} has a broad condition ({cond!r}) "
+                "without greeting/goodbye/acknowledgment exclusions.",
+                ca_label,
+            )
+
+    return WorkflowValidationReport(issues=issues)

@@ -276,10 +276,13 @@ def test_compound_and_mixed_conditions_validate_cleanly(tmp_path: Path) -> None:
 </bpmn:definitions>""",
         encoding="utf-8",
     )
-    wf, _ = convert_bpmn_file(xml_path, project_id="demo-proj")
+    wf, stats = convert_bpmn_file(xml_path, project_id="demo-proj")
     report = validate_workflow(wf)
     assert not report.errors
-    assert not report.warnings
+    assert [w.code for w in report.warnings] == [
+        "UNDECLARED_TRANSITION_VARIABLE"
+    ]
+    assert stats["undeclared_transition_variables"]
     ask_step = next(s for s in wf["steps"] if s["id"] == "task_ask")
     to_no = next(
         t for t in ask_step["transitions"] if t["targetStepId"] == "task_no")
@@ -365,3 +368,88 @@ def test_convert_bpmn_translates_js_string_and_numeric_conditions(
     assert conds["t_a"] == "plan.contains('Pro') AND count >= 2"
     assert conds["t_b"] == "code.startsWith('QC') OR plan.contains('VIP')"
     assert conds["t_c"] == "code.endsWith('01')"
+
+
+def test_convert_bpmn_best_practices_rules_1_to_5(tmp_path: Path) -> None:
+    """Verifies tool modes, boolean normalization, enum descriptions,
+    SYSTEM_ACTION fallback transitions, and undeclared variable tracking."""
+    xml_path = tmp_path / "bp_flow.xml"
+    xml_path.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_BP" name="Best Practices Flow">
+    <bpmn:startEvent id="start_1" />
+    <bpmn:task id="task_open" name="Call Opening" type="function" />
+    <bpmn:exclusiveGateway id="gw_open" />
+    <bpmn:task id="task_api" name="Balance Lookup" type="function" />
+    <bpmn:exclusiveGateway id="gw_api" />
+    <bpmn:task id="task_reason" name="Ask Reason" type="multichoice">
+      <bpmn:stepQuestionEn><![CDATA[<p>Why are you calling?</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepSignalsEn><![CDATA[<p id='bill'>1. Billing</p><p id='tech'>2. Tech</p>]]></bpmn:stepSignalsEn>
+    </bpmn:task>
+    <bpmn:task id="task_xfer" name="Transfer Call" type="info">
+      <bpmn:stepBodyEn><![CDATA[Transfer to specialist.]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:endEvent id="end_1" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start_1" targetRef="task_open" />
+    <bpmn:sequenceFlow id="f2" sourceRef="task_open" targetRef="gw_open" />
+    <bpmn:sequenceFlow id="f3" sourceRef="gw_open" targetRef="task_api" name="validated" />
+    <bpmn:sequenceFlow id="f4" sourceRef="gw_open" targetRef="task_xfer" name="not Validated" />
+    <bpmn:sequenceFlow id="f5" sourceRef="task_api" targetRef="gw_api" />
+    <bpmn:sequenceFlow id="f6" sourceRef="gw_api" targetRef="task_reason" condition="tw.local.seasonBegun" />
+    <bpmn:sequenceFlow id="f7" sourceRef="gw_api" targetRef="task_xfer" condition="!tw.local.balanceOk" />
+    <bpmn:sequenceFlow id="f8" sourceRef="task_reason" targetRef="end_1" />
+    <bpmn:sequenceFlow id="f9" sourceRef="task_xfer" targetRef="end_1" />
+  </bpmn:process>
+</bpmn:definitions>""",
+        encoding="utf-8",
+    )
+    tool_map = {
+        "Balance Lookup": {
+            "ces_tool": "projects/p/locations/us/apps/a/tools/get_balance",
+            "output_variables": [{
+                "name": "balanceOk",
+                "type": "booleanType",
+                "description": "Whether balance lookup succeeded.",
+            }],
+        }
+    }
+    wf, stats = convert_bpmn_file(xml_path, project_id="p", tool_map=tool_map)
+    by_id = {s["id"]: s for s in wf["steps"]}
+
+    # 1. Workflow-only SYSTEM_ACTION tool defaults to proactive=False, reactive=True
+    tool_spec = by_id["task_api"]["actions"][0]["systemAction"]["cesToolSpec"]
+    assert tool_spec["proactiveEnabled"] is False
+    assert tool_spec["reactiveEnabled"] is True
+
+    # 2. Bare boolean gateway labels and tw.local flags normalize to = true / = false
+    open_conds = {
+        t["targetStepId"]: t["condition"]["variableCondition"]
+        for t in by_id["task_open"]["transitions"]
+    }
+    assert open_conds["task_api"] == "validated = true"
+    assert open_conds["task_xfer"] == "validated = false"
+
+    api_trs = by_id["task_api"]["transitions"]
+    api_conds = {
+        t["targetStepId"]: t.get("condition", {}).get("variableCondition")
+        for t in api_trs
+    }
+    assert api_conds["task_reason"] == "seasonBegun = true"
+    assert api_conds["task_xfer"] == "balanceOk = false"
+
+    # 4. Branching SYSTEM_ACTION gets an unconditional fallback transition to end
+    assert any("condition" not in t and t["targetStepId"] == "end"
+               for t in api_trs)
+
+    # 3. multichoice maps to INFORMATION_COLLECTION with Allowed values in description
+    assert by_id["task_reason"]["type"] == "INFORMATION_COLLECTION"
+    reason_var = by_id["task_reason"]["actions"][0]["humanAgentAction"][
+        "informationCollectionAction"]["variables"][0]
+    assert "Allowed values: bill, tech" in reason_var["description"]
+
+    # 5. Undeclared transition variable (seasonBegun) is surfaced in stats & validator
+    assert any("seasonBegun" in msg
+               for msg in stats["undeclared_transition_variables"])
+    assert not any("balanceOk" in msg
+                   for msg in stats["undeclared_transition_variables"])

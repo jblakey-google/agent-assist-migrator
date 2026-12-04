@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from agent_assist_migrator.cli import main
 from agent_assist_migrator.client import DialogflowRestClient
 from agent_assist_migrator.workflow_validator import (
+    validate_companion_agent,
     validate_workflow,
     validate_workflow_batch,
 )
@@ -296,6 +297,10 @@ def test_cli_workflow_validate_and_import_batch(
     attached = [s["workflow"] for s in ca["companionAgentWorkflowSpecs"]]
     assert expected_child in attached
     assert expected_parent in attached
+    for spec in ca["companionAgentWorkflowSpecs"]:
+        if spec["workflow"] in (expected_child, expected_parent):
+            assert spec["proactiveEnabled"] is True
+            assert spec["reactiveEnabled"] is False
 
 
 def test_validate_string_method_conditions_grouping_and_empty_tool_spec(
@@ -355,3 +360,125 @@ def test_validate_string_method_conditions_grouping_and_empty_tool_spec(
     assert not bad_report.is_valid
     assert "UNBALANCED_CONDITION_PARENS" in {i.code for i in bad_report.errors}
     assert "MISSING_CES_TOOL_BINDING" in {i.code for i in bad_report.warnings}
+
+
+def test_validate_best_practices_warnings_and_companion_agent() -> None:
+    wf = {
+        "displayName": "BP Audit Workflow",
+        "rootStepId": "step_api",
+        "steps": [
+            {
+                "id": "step_api",
+                "type": "SYSTEM_ACTION",
+                "actions": [{
+                    "systemAction": {
+                        "cesToolSpec": {
+                            "cesTool": "projects/p/locations/us/apps/a/tools/t1",
+                            "proactiveEnabled": True,
+                        },
+                        "displayDetails": {
+                            "content": "Lookup account."
+                        },
+                    }
+                }],
+                "transitions": [
+                    {
+                        "targetStepId": "step_ask",
+                        "condition": {
+                            "variableCondition": "validated"
+                        },
+                    },
+                    {
+                        "targetStepId": "end",
+                        "condition": {
+                            "variableCondition": "seasonBegun = true"
+                        },
+                    },
+                ],
+            },
+            {
+                "id": "step_ask",
+                "type": "INFORMATION_COLLECTION",
+                "actions": [{
+                    "humanAgentAction": {
+                        "informationCollectionAction": {
+                            "variables": [{
+                                "name": "choice",
+                                "description": "Customer selection",
+                                "enumType": {
+                                    "values": ["yes", "no"]
+                                },
+                            }],
+                            "messageSuggestionConfig": {
+                                "content": "Ask customer."
+                            },
+                        }
+                    }
+                }],
+                "transitions": [{
+                    "targetStepId": "end"
+                }],
+            },
+            {
+                "id": "end",
+                "type": "END_WORKFLOW"
+            },
+        ],
+    }
+    report = validate_workflow(wf)
+    assert report.is_valid
+    warn_codes = {w.code for w in report.warnings}
+    assert {
+        "PROACTIVE_WORKFLOW_TOOL",
+        "BARE_BOOLEAN_CONDITION",
+        "UNDECLARED_TRANSITION_VARIABLE",
+        "ENUM_VALUES_NOT_IN_DESCRIPTION",
+        "MISSING_SYSTEM_ACTION_FALLBACK",
+    }.issubset(warn_codes)
+
+    bad_ca = {
+        "displayName": "Migrated CA",
+        "overarchingGuidance": "You are an AI Co-Pilot.",
+        "cesToolSpecs": [{
+            "cesTool": "projects/p/locations/us/apps/a/tools/t1",
+            "proactiveEnabled": True,
+        }],
+        "companionAgentWorkflowSpecs": [{
+            "workflow": "projects/p/locations/global/companionAgentWorkflows/wf1",
+            "proactiveEnabled": True,
+            "reactiveEnabled": True,
+        }],
+        "guidanceInstructions": [{
+            "displayName": "Dead Air Check",
+            "condition": "After human agent has spoken at least once",
+        }],
+    }
+    ca_report = validate_companion_agent(bad_ca, workflows=[wf])
+    assert {w.code for w in ca_report.warnings} == {
+        "PROACTIVE_WORKFLOW_TOOL",
+        "REACTIVE_WORKFLOW_SPEC",
+        "MISSING_NON_SUPPORT_SUPPRESSION",
+        "BROAD_GUIDANCE_CONDITION",
+    }
+
+    clean_ca = {
+        "displayName": "Migrated CA",
+        "overarchingGuidance":
+            "Keep replies concise. Do not trigger on greetings or goodbyes.",
+        "cesToolSpecs": [{
+            "cesTool": "projects/p/locations/us/apps/a/tools/t1",
+            "proactiveEnabled": False,
+            "reactiveEnabled": True,
+        }],
+        "companionAgentWorkflowSpecs": [{
+            "workflow": "projects/p/locations/global/companionAgentWorkflows/wf1",
+            "proactiveEnabled": True,
+            "reactiveEnabled": False,
+        }],
+        "guidanceInstructions": [{
+            "displayName": "Dead Air Check",
+            "condition":
+                "During prolonged silence (>=30s), never on greetings or goodbyes",
+        }],
+    }
+    assert not validate_companion_agent(clean_ca, workflows=[wf]).issues

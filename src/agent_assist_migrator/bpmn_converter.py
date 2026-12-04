@@ -39,6 +39,9 @@ _TW_STR_METHOD_RE = re.compile(
 _TW_INDEXOF_RE = re.compile(
     r'tw\.local\.([A-Za-z0-9_.]+)\.indexOf\(\s*(?:"([^"]*)"|\'([^\']*)\')\s*\)'
     r"\s*(?:!=\s*-1|>=\s*0|>\s*-1)")
+_TW_BARE_BOOL_RE = re.compile(r"^(!?)\s*tw\.local\.([A-Za-z0-9_.]+)$")
+_BARE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_NOT_IDENT_RE = re.compile(r"^not\s+([A-Za-z_][A-Za-z0-9_]*)$", re.IGNORECASE)
 _JS_MATCH_RE = re.compile(r"match\(/([^/]+)/[a-z]*\)", re.IGNORECASE)
 _LEAD_NUM_RE = re.compile(r"^\d+[\s._-]*")
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -222,7 +225,27 @@ def _translate_tw_clause(
         safe_val = val.replace("'", "\\'")
         return f"{_target(var_raw)}.contains('{safe_val}')"
 
+    bool_m = _TW_BARE_BOOL_RE.fullmatch(part)
+    if bool_m:
+        neg, var_raw = bool_m.groups()
+        bool_val = "false" if neg else "true"
+        return f"{_target(var_raw)} = {bool_val}"
+
     return None
+
+
+def _normalize_nl_condition(nl: str) -> str:
+    """Normalizes bare boolean labels into explicit ``var = true/false``."""
+    stripped = nl.strip()
+    not_m = _NOT_IDENT_RE.fullmatch(stripped)
+    if not_m:
+        ident = not_m.group(1)
+        norm_ident = (ident.lower()
+                      if ident.isupper() or ident[0].isupper() else ident)
+        return f"{norm_ident} = false"
+    if _BARE_IDENT_RE.fullmatch(stripped):
+        return f"{stripped} = true"
+    return stripped
 
 
 def _parse_condition(
@@ -240,7 +263,7 @@ def _parse_condition(
     if not decoded:
         nl = _clean_nl_label(edge_name)
         if nl and nl.lower() not in ("end", "continue", "done"):
-            return False, {"variableCondition": nl}
+            return False, {"variableCondition": _normalize_nl_condition(nl)}
         return False, None
 
     # Attempt structured tw.local clause translation (up to 3 OR/AND).
@@ -265,7 +288,9 @@ def _parse_condition(
     matches = _JS_MATCH_RE.findall(decoded)
     nl_from_edge = _clean_nl_label(edge_name)
     if nl_from_edge:
-        return False, {"variableCondition": nl_from_edge}
+        return False, {
+            "variableCondition": _normalize_nl_condition(nl_from_edge)
+        }
     if matches:
         tokens = " / ".join(matches)
         return False, {"variableCondition": f"Matches {tokens}"}
@@ -540,8 +565,12 @@ def convert_bpmn_file(
         if override.get("ces_tool") or override.get("ces_toolset"):
             stats["system_actions"] += 1
             spec: dict[str, Any] = {
-                "confirmationRequirement": "NOT_REQUIRED",
-                "proactiveEnabled": True,
+                "confirmationRequirement":
+                    override.get("confirmation_requirement", "NOT_REQUIRED"),
+                "proactiveEnabled":
+                    bool(override.get("proactive_enabled", False)),
+                "reactiveEnabled":
+                    bool(override.get("reactive_enabled", True)),
             }
             if override.get("ces_tool"):
                 spec["cesTool"] = override["ces_tool"]
@@ -627,28 +656,38 @@ def convert_bpmn_file(
             continue
 
         # 3. Question / Multi-choice / Yes-No -> INFORMATION_COLLECTION
-        if t_type in ("multi", "yesno"):
+        if t_type in ("multi", "multichoice", "yesno"):
             options = _parse_choice_options(elem, lang, b64_sig)
             var_name = sanitize_id(
                 f"{sid}_answer" if len(options) != 2 else f"{sid}_choice",
                 "answer")
             if len(options) > 1 or len(step_edges) > 1:
                 enum_vals = [opt_id for opt_id, _ in options] or ["yes", "no"]
-                opt_desc = "; ".join(
-                    f"{oid}: {lbl}"
-                    for oid, lbl in options) or "Selected branch option."
+                allowed_str = ", ".join(enum_vals)
+                if options:
+                    opt_desc = "; ".join(
+                        f"{oid}: {lbl}" for oid, lbl in options)
+                    var_desc = (
+                        f"{t_name}. Allowed values: {allowed_str} "
+                        f"({opt_desc}).")
+                else:
+                    var_desc = f"{t_name}. Allowed values: {allowed_str}."
                 var_def: dict[str, Any] = {
                     "name": var_name,
-                    "description": f"{t_name}. Options: {opt_desc}",
+                    "description": var_desc,
                     "enumType": {
                         "values": enum_vals
                     },
                 }
             else:
                 vkey = "booleanType" if t_type == "yesno" else "stringType"
+                var_desc = (
+                    f"{t_name} (Allowed values: true, false)."
+                    if vkey == "booleanType" else
+                    f"{t_name} (e.g., customer-provided response).")
                 var_def = {
                     "name": var_name,
-                    "description": t_name,
+                    "description": var_desc,
                     vkey: {},
                 }
 
@@ -827,6 +866,11 @@ def convert_bpmn_file(
                                 "variableCondition": f"Route to {norm_tgt}"
                             },
                         })
+            # Guarantee SYSTEM_ACTION branching steps always have an
+            # unconditional fallback transition so tool failures cannot stall.
+            if step.get("type") == "SYSTEM_ACTION" and not default_seen:
+                default_seen = True
+                transitions.append({"targetStepId": "end"})
             # Guarantee non-default transitions precede any fallback default.
             transitions.sort(key=lambda t: 1 if "condition" not in t else 0)
         else:
@@ -957,6 +1001,10 @@ def convert_bpmn_file(
     val = validate_workflow(workflow_json, workflow_label=chosen_wf_id)
     stats["validation_errors"] = len(val.errors)
     stats["validation_warnings"] = len(val.warnings)
+    stats["undeclared_transition_variables"] = sorted({
+        i.message for i in val.warnings
+        if i.code == "UNDECLARED_TRANSITION_VARIABLE"
+    })
     return workflow_json, stats
 
 
