@@ -36,6 +36,23 @@ uv sync
 uv run agent-assist-migrator --help
 ```
 
+### Install as an AI Agent Skill (Jetski, Gemini, Claude Code, Codex, etc.)
+
+This repo ships a standalone, agent-agnostic skill at [skills/agent-assist-migrator/SKILL.md](skills/agent-assist-migrator/SKILL.md) with an installer script:
+
+```bash
+# Install into all detected agent skill directories (~/.gemini/config/skills, ~/.claude/skills, ~/.codex/skills)
+./scripts/install-skill.sh
+
+# Or target a specific agent / project-local skills folder (use --symlink for live dev edits)
+./scripts/install-skill.sh --jetski --symlink
+./scripts/install-skill.sh --claude
+./scripts/install-skill.sh --target ./.agents/skills
+
+# Uninstall
+./scripts/install-skill.sh --uninstall --jetski
+```
+
 **Permissions**: Caller credentials require read access on the source project (`roles/dialogflow.reader`, `roles/ces.viewer` if exporting CES apps) and write access on the destination project (`roles/dialogflow.admin`, `roles/ces.admin`, and read/write on target Pub/Sub topics).
 
 ---
