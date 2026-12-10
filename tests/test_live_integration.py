@@ -811,7 +811,7 @@ def test_live_bpmn_nested_workflows_roundtrip(tmp_path: Path) -> None:
                     },
                 }],
             },
-            agent_id=f"{run_id}-ca",
+            companion_agent_id=f"{run_id}-ca",
         )
         ca_name = ca_res["name"]
         created.append(("companion_agent", ca_name))
