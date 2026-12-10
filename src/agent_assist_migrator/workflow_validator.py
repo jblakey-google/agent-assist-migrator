@@ -9,6 +9,10 @@ from typing import Any, Optional
 _MAX_DISPLAY_NAME_LEN = 63
 _MAX_WORKFLOWS_PER_AGENT = 20
 _MAX_CONDITION_CLAUSES = 3
+_RESERVED_STEP_IDS = frozenset({"__END__"})
+_NEGATION_CLAUSE_RE = re.compile(r"^\s*!\s*[A-Za-z_][A-Za-z0-9_.-]*\s*$")
+_NULL_LITERAL_RE = re.compile(r"^(?:null|none|undefined)$", re.IGNORECASE)
+_BOOL_LITERAL_RE = re.compile(r"^(?:true|false)$", re.IGNORECASE)
 
 _WORKFLOW_RESOURCE_RE = re.compile(
     r"^projects/([^/]+)/locations/([^/]+)/companionAgentWorkflows/([^/]+)$")
@@ -385,6 +389,18 @@ def _validate_condition(
             )
             continue
 
+        if _NEGATION_CLAUSE_RE.match(clause):
+            _add(
+                issues,
+                "error",
+                "UNSUPPORTED_NEGATION_SYNTAX",
+                f"Negation syntax {clause!r} is not supported; use explicit "
+                "'var = false' instead.",
+                wf_label,
+                step_id,
+            )
+            continue
+
         match = _COMPARE_CLAUSE_RE.match(clause)
         if not match:
             _add(
@@ -396,7 +412,19 @@ def _validate_condition(
                 step_id,
             )
             continue
-        var_name, op, _ = match.groups()
+        var_name, op, rhs = match.groups()
+        rhs_clean = rhs.strip()
+        if _NULL_LITERAL_RE.fullmatch(rhs_clean):
+            _add(
+                issues,
+                "error",
+                "NULL_COMPARISON_NOT_SUPPORTED",
+                f"Null comparison {clause!r} is not supported by the runtime "
+                "condition parser.",
+                wf_label,
+                step_id,
+            )
+            continue
         base_var = var_name.split(".")[0]
         vtype = var_types.get(base_var)
         if base_var not in var_types:
@@ -407,6 +435,17 @@ def _validate_condition(
                 f"Transition condition references variable {base_var!r} "
                 "which is not declared in any workflow step variable or "
                 "outputVariableMappings.",
+                wf_label,
+                step_id,
+            )
+        elif vtype == "booleanType" and not _BOOL_LITERAL_RE.fullmatch(
+                rhs_clean):
+            _add(
+                issues,
+                "error",
+                "BOOLEAN_LITERAL_MISMATCH",
+                f"Boolean variable {var_name!r} compared against non-boolean "
+                f"literal {rhs_clean!r}; use true or false.",
                 wf_label,
                 step_id,
             )
@@ -497,6 +536,17 @@ def _validate_step_action(
                          "informationalMessageAction",
                          "informational_message_action") if isinstance(
                              ha, dict) else None)
+            if not isinstance(ira, dict):
+                _add(
+                    issues,
+                    "error",
+                    "ACTION_TYPE_MISMATCH",
+                    "INFORMATIONAL_MESSAGE step requires "
+                    "'humanAgentAction.informationalResponseAction'.",
+                    wf_label,
+                    step_id,
+                )
+                continue
             if isinstance(ha, dict) and ("informationalMessageAction" in ha or
                                          "informational_message_action" in ha):
                 _add(
@@ -527,8 +577,18 @@ def _validate_step_action(
             ica = (_pick(ha, "informationCollectionAction",
                          "information_collection_action") if isinstance(
                              ha, dict) else None)
-            variables = (ica.get("variables")
-                         if isinstance(ica, dict) else None)
+            if not isinstance(ica, dict):
+                _add(
+                    issues,
+                    "error",
+                    "ACTION_TYPE_MISMATCH",
+                    "INFORMATION_COLLECTION step requires "
+                    "'humanAgentAction.informationCollectionAction'.",
+                    wf_label,
+                    step_id,
+                )
+                continue
+            variables = ica.get("variables")
             if not variables:
                 _add(
                     issues,
@@ -560,23 +620,32 @@ def _validate_step_action(
             mesa = (_pick(ha, "manualExternalSystemAction",
                           "manual_external_system_action") if isinstance(
                               ha, dict) else None)
-            if isinstance(mesa, dict):
-                for var in mesa.get("variables") or []:
-                    _validate_variable(var, wf_label, step_id, var_types,
-                                       issues)
-                details = _pick(mesa, "displayDetails", "display_details")
-                content = (_pick(details, "content") if isinstance(
-                    details, dict) else None)
-                if not content:
-                    _add(
-                        issues,
-                        "warning",
-                        "MISSING_DISPLAY_DETAILS",
-                        "MANUAL_ACTION step should populate "
-                        "displayDetails.content.",
-                        wf_label,
-                        step_id,
-                    )
+            if not isinstance(mesa, dict):
+                _add(
+                    issues,
+                    "error",
+                    "ACTION_TYPE_MISMATCH",
+                    "MANUAL_ACTION step requires "
+                    "'humanAgentAction.manualExternalSystemAction'.",
+                    wf_label,
+                    step_id,
+                )
+                continue
+            for var in mesa.get("variables") or []:
+                _validate_variable(var, wf_label, step_id, var_types, issues)
+            details = _pick(mesa, "displayDetails", "display_details")
+            content = (_pick(details, "content")
+                       if isinstance(details, dict) else None)
+            if not content:
+                _add(
+                    issues,
+                    "warning",
+                    "MISSING_DISPLAY_DETAILS",
+                    "MANUAL_ACTION step should populate "
+                    "displayDetails.content.",
+                    wf_label,
+                    step_id,
+                )
         elif step_type == "SYSTEM_ACTION":
             if not isinstance(sa, dict):
                 _add(issues, "error", "MISSING_SYSTEM_ACTION",
@@ -606,8 +675,20 @@ def _validate_step_action(
                     )
             elif isinstance(ces_toolset_spec, dict) and str(
                     _pick(ces_toolset_spec, "cesToolset", "ces_toolset",
-                          "toolset", "toolId", "tool_id") or "").strip():
+                          "toolset", "operationId", "operation_id", "toolId",
+                          "tool_id") or "").strip():
                 has_tool = True
+                if ("toolId" in ces_toolset_spec or
+                        "tool_id" in ces_toolset_spec):
+                    _add(
+                        issues,
+                        "error",
+                        "INVALID_TOOLSET_FIELD",
+                        "toolsetTool uses invalid field 'toolId'; use "
+                        "'operationId' per v2beta1 proto.",
+                        wf_label,
+                        step_id,
+                    )
                 if _pick(ces_toolset_spec, "proactiveEnabled",
                          "proactive_enabled") is True:
                     _add(
@@ -696,6 +777,9 @@ def validate_workflow(
         if "/" in sid:
             _add(issues, "error", "SLASH_IN_STEP_ID",
                  f"Step ID {sid!r} must not contain '/'.", wf_label, sid)
+        if sid in _RESERVED_STEP_IDS:
+            _add(issues, "error", "RESERVED_STEP_ID",
+                 f"Step ID {sid!r} is reserved by the runtime.", wf_label, sid)
         if sid in steps_by_id:
             _add(issues, "error", "DUPLICATE_STEP_ID",
                  f"Duplicate step ID {sid!r}.", wf_label, sid)
@@ -718,18 +802,51 @@ def validate_workflow(
     var_types: dict[str, str] = {}
     pending_conditions: list[tuple[str, Any]] = []
 
+    wf_name = str(workflow.get("name") or "")
+    wf_match = _WORKFLOW_RESOURCE_RE.match(wf_name)
+    seen_nested_targets: set[str] = set()
+
     for sid, step in steps_by_id.items():
         stype = str(step.get("type") or "").strip()
-        if stype and stype not in _SUPPORTED_STEP_TYPES:
+        if not stype:
+            _add(issues, "error", "MISSING_STEP_TYPE",
+                 f"Step {sid!r} is missing required 'type'.", wf_label, sid)
+        elif stype not in _SUPPORTED_STEP_TYPES:
             _add(issues, "warning", "UNKNOWN_STEP_TYPE",
                  f"Unrecognized step type {stype!r}.", wf_label, sid)
 
+        nested = _pick(step, "nestedWorkflow", "nested_workflow")
+        if stype != "NESTED_WORKFLOW" and nested is not None:
+            _add(
+                issues,
+                "error",
+                "DISALLOWED_NESTED_WORKFLOW",
+                "nestedWorkflow can only be set when step type is "
+                "NESTED_WORKFLOW.",
+                wf_label,
+                sid,
+            )
+
         if stype == "NESTED_WORKFLOW":
-            nested = _pick(step, "nestedWorkflow", "nested_workflow")
-            target_wf = (_pick(nested, "companionAgentWorkflow",
-                               "companion_agent_workflow") if isinstance(
-                                   nested, dict) else None)
-            if not target_wf or not _WORKFLOW_RESOURCE_RE.match(str(target_wf)):
+            canonical_wf = (_pick(nested, "workflow")
+                            if isinstance(nested, dict) else None)
+            legacy_wf = (_pick(nested, "companionAgentWorkflow",
+                               "companion_agent_workflow")
+                         if isinstance(nested, dict) else None)
+            if legacy_wf and not canonical_wf:
+                _add(
+                    issues,
+                    "error",
+                    "INVALID_NESTED_WORKFLOW_FIELD",
+                    "Use 'nestedWorkflow.workflow' instead of "
+                    "'companionAgentWorkflow' per v2beta1 proto.",
+                    wf_label,
+                    sid,
+                )
+            target_wf = canonical_wf or legacy_wf
+            target_match = (_WORKFLOW_RESOURCE_RE.match(str(target_wf))
+                            if target_wf else None)
+            if not target_wf or not target_match:
                 _add(
                     issues,
                     "error",
@@ -740,9 +857,32 @@ def validate_workflow(
                     wf_label,
                     sid,
                 )
-            elif workflow.get("name") and target_wf == workflow.get("name"):
-                _add(issues, "error", "SELF_NESTED_WORKFLOW",
-                     "Workflow cannot nest itself.", wf_label, sid)
+            else:
+                if wf_name and target_wf == wf_name:
+                    _add(issues, "error", "SELF_NESTED_WORKFLOW",
+                         "Workflow cannot nest itself.", wf_label, sid)
+                if wf_match and (target_match.group(1) != wf_match.group(1) or
+                                 target_match.group(2) != wf_match.group(2)):
+                    _add(
+                        issues,
+                        "error",
+                        "CROSS_LOCATION_NESTED_WORKFLOW",
+                        f"Nested workflow {target_wf!r} must be in the same "
+                        f"project and location as parent {wf_name!r}.",
+                        wf_label,
+                        sid,
+                    )
+                if str(target_wf) in seen_nested_targets:
+                    _add(
+                        issues,
+                        "warning",
+                        "DUPLICATE_NESTED_WORKFLOW",
+                        f"Nested workflow {target_wf!r} is referenced more "
+                        "than once in the same parent workflow.",
+                        wf_label,
+                        sid,
+                    )
+                seen_nested_targets.add(str(target_wf))
 
         _validate_step_action(step, stype, sid, wf_label, var_types, issues)
 
@@ -874,7 +1014,7 @@ def validate_workflow_batch(
                 continue
             nested = _pick(step, "nestedWorkflow", "nested_workflow")
             if isinstance(nested, dict):
-                child = _pick(nested, "companionAgentWorkflow",
+                child = _pick(nested, "workflow", "companionAgentWorkflow",
                               "companion_agent_workflow")
                 if isinstance(child, str) and child:
                     children.add(child)
@@ -896,9 +1036,24 @@ def validate_workflow_batch(
             child_wf = by_name.get(child_name)
             if not child_wf:
                 continue
-            for step in child_wf.get("steps") or []:
-                if isinstance(step,
-                              dict) and step.get("type") == "NESTED_WORKFLOW":
+            child_steps = child_wf.get("steps") or []
+            child_root_id = str(
+                _pick(child_wf, "rootStepId", "root_step_id") or "").strip()
+            for step in child_steps:
+                if not isinstance(step, dict):
+                    continue
+                if (child_root_id and step.get("id") == child_root_id and
+                        step.get("type") == "END_WORKFLOW"):
+                    _add(
+                        combined.issues,
+                        "error",
+                        "NESTED_CHILD_ROOT_IS_END",
+                        f"Child workflow {child_name!r} referenced by "
+                        f"{parent_key!r} has an END_WORKFLOW rootStepId "
+                        "(nested children must have a meaningful root step).",
+                        parent_key,
+                    )
+                if step.get("type") == "NESTED_WORKFLOW":
                     _add(
                         combined.issues,
                         "error",
@@ -964,11 +1119,42 @@ def validate_companion_agent(
                 ca_label,
             )
 
-    for wf_spec in (_pick(companion_agent, "companionAgentWorkflowSpecs",
-                          "companion_agent_workflow_specs") or []):
+    wf_specs = (_pick(companion_agent, "companionAgentWorkflowSpecs",
+                      "companion_agent_workflow_specs") or [])
+    if len(wf_specs) > _MAX_WORKFLOWS_PER_AGENT:
+        _add(
+            issues,
+            "error",
+            "WORKFLOW_CAP_EXCEEDED",
+            f"CompanionAgent attaches {len(wf_specs)} workflows; server hard "
+            f"cap is {_MAX_WORKFLOWS_PER_AGENT} (kMaxCompanionAgentWorkflows).",
+            ca_label,
+        )
+    seen_wf_refs: set[str] = set()
+    for wf_spec in wf_specs:
         if not isinstance(wf_spec, dict):
             continue
         wf_ref = str(wf_spec.get("workflow") or "").strip()
+        if wf_ref:
+            if wf_ref in seen_wf_refs:
+                _add(
+                    issues,
+                    "error",
+                    "DUPLICATE_WORKFLOW_SPEC",
+                    f"Duplicate workflow attachment {wf_ref!r} in "
+                    "companionAgentWorkflowSpecs.",
+                    ca_label,
+                )
+            seen_wf_refs.add(wf_ref)
+        if _pick(wf_spec, "proactiveEnabled", "proactive_enabled") is not True:
+            _add(
+                issues,
+                "warning",
+                "WORKFLOW_NOT_PROACTIVE",
+                f"Workflow spec {wf_ref!r} does not set proactiveEnabled=true; "
+                "attached workflows will not trigger proactively.",
+                ca_label,
+            )
         if _pick(wf_spec, "reactiveEnabled", "reactive_enabled") is True:
             _add(
                 issues,

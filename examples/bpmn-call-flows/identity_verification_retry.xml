@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_IdentityVerificationRetry" name="Identity Verification Retry" processid="1.sample-identity-retry-0003" type="process">
+    <bpmn:serachDescriptionEn><![CDATA[Verify caller identity with a retry loop (demonstrates BPMN cycle reconciliation into a strict CompanionAgent DAG with explicit cycle_edge_removed gap reporting).]]></bpmn:serachDescriptionEn>
+    <bpmn:serachDescriptionFr><![CDATA[Vérifier l'identité de l'appelant avec une boucle de nouvelle tentative.]]></bpmn:serachDescriptionFr>
+    <bpmn:startEvent id="start_verify" />
+    <bpmn:task id="task_check_pin" name="Verify Account PIN" type="yesno">
+      <bpmn:stepQuestionEn><![CDATA[<p>Ask the caller for their 4-digit account PIN and confirm whether it matches the account record.</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepQuestionFr><![CDATA[<p>Demandez à l'appelant son NIP à 4 chiffres et confirmez s'il correspond au dossier.</p>]]></bpmn:stepQuestionFr>
+      <bpmn:stepSignalsEn><![CDATA[<p id='y'>1. Verified</p><p id='n'>2. Failed</p>]]></bpmn:stepSignalsEn>
+      <bpmn:stepSignalsFr><![CDATA[<p id='y'>1. Vérifié</p><p id='n'>2. Échec</p>]]></bpmn:stepSignalsFr>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw_pin_result" />
+    <bpmn:task id="task_verified" name="Confirm Verification Complete" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Thank the caller for verifying their identity and proceed with their request.</p>]]></bpmn:stepBodyEn>
+      <bpmn:stepBodyFr><![CDATA[<p>Remerciez l'appelant pour la vérification et poursuivez sa demande.</p>]]></bpmn:stepBodyFr>
+    </bpmn:task>
+    <bpmn:task id="task_retry_choice" name="Offer PIN Retry" type="yesno">
+      <bpmn:stepQuestionEn><![CDATA[<p>The PIN did not match. Ask whether the caller would like to try another PIN or escalate to manual verification.</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepQuestionFr><![CDATA[<p>Le NIP ne correspond pas. Demandez si l'appelant souhaite réessayer ou passer à la vérification manuelle.</p>]]></bpmn:stepQuestionFr>
+      <bpmn:stepSignalsEn><![CDATA[<p id='y'>1. Retry PIN</p><p id='n'>2. Escalate</p>]]></bpmn:stepSignalsEn>
+      <bpmn:stepSignalsFr><![CDATA[<p id='y'>1. Réessayer</p><p id='n'>2. Escalader</p>]]></bpmn:stepSignalsFr>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw_retry" />
+    <bpmn:task id="task_escalate" name="Escalate to Manual Verification" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Transfer the caller to the Fraud &amp; Identity desk for manual verification per <a href="https://docs.example.com/identity-escalation">Identity Escalation Policy</a>.</p>]]></bpmn:stepBodyEn>
+      <bpmn:stepBodyFr><![CDATA[<p>Transférez l'appelant à l'équipe de vérification manuelle selon la <a href="https://docs.example.com/identity-escalation">Politique d'escalade</a>.</p>]]></bpmn:stepBodyFr>
+    </bpmn:task>
+    <bpmn:endEvent id="end_verify" />
+
+    <bpmn:sequenceFlow id="v1" sourceRef="start_verify" targetRef="task_check_pin" />
+    <bpmn:sequenceFlow id="v2" sourceRef="task_check_pin" targetRef="gw_pin_result" />
+    <bpmn:sequenceFlow id="v3" sourceRef="gw_pin_result" targetRef="task_verified" name="1.verified" condition="tw.local.answer%3D%3D%22y%22" />
+    <bpmn:sequenceFlow id="v4" sourceRef="gw_pin_result" targetRef="task_retry_choice" name="2.failed" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="v5" sourceRef="task_retry_choice" targetRef="gw_retry" />
+    <!-- Intentional BPMN cycle back-edge: loops back to task_check_pin on retry -->
+    <bpmn:sequenceFlow id="v6_cycle" sourceRef="gw_retry" targetRef="task_check_pin" name="1.retry" condition="tw.local.answer%3D%3D%22y%22" />
+    <bpmn:sequenceFlow id="v7" sourceRef="gw_retry" targetRef="task_escalate" name="2.escalate" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="v8" sourceRef="task_verified" targetRef="end_verify" />
+    <bpmn:sequenceFlow id="v9" sourceRef="task_escalate" targetRef="end_verify" />
+  </bpmn:process>
+</bpmn:definitions>

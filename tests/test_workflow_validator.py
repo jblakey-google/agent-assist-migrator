@@ -169,7 +169,7 @@ def test_validate_batch_multi_level_nesting_and_cap() -> None:
                 "id": "call_gc",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "companionAgentWorkflow": grandchild["name"]
+                    "workflow": grandchild["name"]
                 },
                 "transitions": [{
                     "targetStepId": "done"
@@ -193,7 +193,7 @@ def test_validate_batch_multi_level_nesting_and_cap() -> None:
                 "id": "call_c",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "companionAgentWorkflow": child["name"]
+                    "workflow": child["name"]
                 },
                 "transitions": [{
                     "targetStepId": "done"
@@ -238,7 +238,7 @@ def test_cli_workflow_validate_and_import_batch(
                 "id": "call_sub",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "companionAgentWorkflow":
+                    "workflow":
                         "projects/src/locations/us/companionAgentWorkflows/wf-sub"
                 },
                 "transitions": [{
@@ -295,10 +295,11 @@ def test_cli_workflow_validate_and_import_batch(
     ca = fake_store.resources[
         "projects/dev-proj/locations/us/companionAgents/ca-sample-en"]
     attached = [s["workflow"] for s in ca["companionAgentWorkflowSpecs"]]
-    assert expected_child in attached
+    # Nested child workflow should NOT be independently attached by default
+    assert expected_child not in attached
     assert expected_parent in attached
     for spec in ca["companionAgentWorkflowSpecs"]:
-        if spec["workflow"] in (expected_child, expected_parent):
+        if spec["workflow"] == expected_parent:
             assert spec["proactiveEnabled"] is True
             assert spec["reactiveEnabled"] is False
 
@@ -482,3 +483,229 @@ def test_validate_best_practices_warnings_and_companion_agent() -> None:
         }],
     }
     assert not validate_companion_agent(clean_ca, workflows=[wf]).issues
+
+
+def test_validate_hardened_graph_condition_toolset_and_agent_rules() -> None:
+    bad_wf = {
+        "displayName": "Hardened Checks",
+        "rootStepId": "__END__",
+        "steps": [
+            {
+                "id": "__END__",
+                "type": "INFORMATION_COLLECTION",
+                "actions": [{
+                    "humanAgentAction": {
+                        "informationCollectionAction": {
+                            "variables": [{
+                                "name": "is_vip",
+                                "description": "VIP flag",
+                                "booleanType": {},
+                            }],
+                            "messageSuggestionConfig": {
+                                "content": "Are you VIP?"
+                            },
+                        }
+                    }
+                }],
+                "transitions": [
+                    {
+                        "targetStepId": "s_bad_type",
+                        "condition": {
+                            "variableCondition": "!is_vip"
+                        },
+                    },
+                    {
+                        "targetStepId": "s_mismatch",
+                        "condition": {
+                            "variableCondition": "is_vip != null"
+                        },
+                    },
+                    {
+                        "targetStepId": "s_toolset",
+                        "condition": {
+                            "variableCondition": "is_vip = 'y'"
+                        },
+                    },
+                ],
+            },
+            {
+                "id": "s_bad_type",
+                "actions": [{
+                    "humanAgentAction": {
+                        "informationalResponseAction": {
+                            "messageSuggestionConfig": {
+                                "content": "Missing type"
+                            }
+                        }
+                    }
+                }],
+                "transitions": [{
+                    "targetStepId": "done"
+                }],
+            },
+            {
+                "id": "s_mismatch",
+                "type": "INFORMATIONAL_MESSAGE",
+                "actions": [{
+                    "humanAgentAction": {
+                        "manualExternalSystemAction": {
+                            "displayDetails": {
+                                "content": "Wrong action kind"
+                            }
+                        }
+                    }
+                }],
+                "transitions": [{
+                    "targetStepId": "done"
+                }],
+            },
+            {
+                "id": "s_toolset",
+                "type": "SYSTEM_ACTION",
+                "actions": [{
+                    "systemAction": {
+                        "toolsetTool": {
+                            "toolset": "projects/p/locations/us/apps/a/toolsets/ts",
+                            "toolId": "old_invalid_field",
+                        },
+                        "displayDetails": {
+                            "content": "Run toolset"
+                        },
+                    }
+                }],
+                "transitions": [{
+                    "targetStepId": "done"
+                }],
+            },
+            {
+                "id": "done",
+                "type": "END_WORKFLOW"
+            },
+        ],
+    }
+    report = validate_workflow(bad_wf)
+    err_codes = {e.code for e in report.errors}
+    assert {
+        "RESERVED_STEP_ID",
+        "MISSING_STEP_TYPE",
+        "ACTION_TYPE_MISMATCH",
+        "UNSUPPORTED_NEGATION_SYNTAX",
+        "NULL_COMPARISON_NOT_SUPPORTED",
+        "BOOLEAN_LITERAL_MISMATCH",
+        "INVALID_TOOLSET_FIELD",
+    }.issubset(err_codes)
+
+    ca_over_cap = {
+        "displayName": "Over Cap Agent",
+        "overarchingGuidance": "Do not trigger on greetings or goodbyes.",
+        "companionAgentWorkflowSpecs": [
+            {
+                "workflow": f"projects/p/locations/global/companionAgentWorkflows/wf_{i}",
+                "proactiveEnabled": i != 0,
+                "reactiveEnabled": False,
+            }
+            for i in range(21)
+        ] + [{
+            "workflow": "projects/p/locations/global/companionAgentWorkflows/wf_1",
+            "proactiveEnabled": True,
+            "reactiveEnabled": False,
+        }],
+    }
+    ca_report = validate_companion_agent(ca_over_cap)
+    assert {e.code for e in ca_report.errors} == {
+        "WORKFLOW_CAP_EXCEEDED",
+        "DUPLICATE_WORKFLOW_SPEC",
+    }
+    assert "WORKFLOW_NOT_PROACTIVE" in {w.code for w in ca_report.warnings}
+
+
+def test_validate_nested_workflow_proto_and_child_constraints(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    empty_child = {
+        "name": "projects/p/locations/us/companionAgentWorkflows/wf-empty",
+        "displayName": "Empty Child",
+        "rootStepId": "end",
+        "steps": [{
+            "id": "end",
+            "type": "END_WORKFLOW"
+        }],
+    }
+    bad_parent = {
+        "name": "projects/p/locations/us/companionAgentWorkflows/wf-parent",
+        "displayName": "Bad Nested Parent",
+        "rootStepId": "s_legacy",
+        "steps": [
+            {
+                "id": "s_legacy",
+                "type": "NESTED_WORKFLOW",
+                "nestedWorkflow": {
+                    "companionAgentWorkflow":
+                        "projects/p/locations/eu/companionAgentWorkflows/wf-eu"
+                },
+                "transitions": [{
+                    "targetStepId": "s_non_nested"
+                }],
+            },
+            {
+                "id": "s_non_nested",
+                "type": "INFORMATIONAL_MESSAGE",
+                "nestedWorkflow": {
+                    "workflow": empty_child["name"]
+                },
+                "actions": [{
+                    "humanAgentAction": {
+                        "informationalResponseAction": {
+                            "messageSuggestionConfig": {
+                                "content": "Hello"
+                            }
+                        }
+                    }
+                }],
+                "transitions": [{
+                    "targetStepId": "s_child1"
+                }],
+            },
+            {
+                "id": "s_child1",
+                "type": "NESTED_WORKFLOW",
+                "nestedWorkflow": {
+                    "workflow": empty_child["name"]
+                },
+                "transitions": [{
+                    "targetStepId": "s_child2"
+                }],
+            },
+            {
+                "id": "s_child2",
+                "type": "NESTED_WORKFLOW",
+                "nestedWorkflow": {
+                    "workflow": empty_child["name"]
+                },
+            },
+        ],
+    }
+    report = validate_workflow_batch([bad_parent, empty_child])
+    err_codes = {e.code for e in report.errors}
+    warn_codes = {w.code for w in report.warnings}
+    assert {
+        "INVALID_NESTED_WORKFLOW_FIELD",
+        "CROSS_LOCATION_NESTED_WORKFLOW",
+        "DISALLOWED_NESTED_WORKFLOW",
+        "NESTED_CHILD_ROOT_IS_END",
+    }.issubset(err_codes)
+    assert "DUPLICATE_NESTED_WORKFLOW" in warn_codes
+
+    # Verify AA_MIGRATE_READONLY blocks mutating workflow import-batch
+    wf_file = tmp_path / "valid.json"
+    wf_file.write_text(json.dumps(_valid_workflow()), encoding="utf-8")
+    monkeypatch.setenv("AA_MIGRATE_READONLY", "prod-locked")
+    assert main([
+        "workflow",
+        "import-batch",
+        str(wf_file),
+        "--project",
+        "prod-locked",
+        "--yes",
+    ]) == 1

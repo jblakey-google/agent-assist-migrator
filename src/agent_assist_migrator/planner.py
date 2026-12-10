@@ -716,9 +716,49 @@ def build_migration_plan(
 
                 existing_for_diff = existing
                 if (rtype == ResourceType.COMPANION_AGENT_WORKFLOW and
-                        existing_name and "steps" not in existing):
-                    existing_for_diff = target_client.get_workflow(
-                        existing_name)
+                        existing_name):
+                    if "steps" not in existing:
+                        existing_for_diff = target_client.get_workflow(
+                            existing_name)
+                    # Check whether the target workflow has unpublished DRAFT
+                    # edits that differ from its LIVE version.
+                    try:
+                        live_wf = target_client.get_workflow(
+                            existing_name, version_type="LIVE")
+                        draft_wf = target_client.get_workflow(
+                            existing_name, version_type="DRAFT")
+                        if live_wf and draft_wf:
+                            live_norm = canonicalize_for_diff(
+                                live_wf,
+                                src_project=dst_project,
+                                src_location=dst_location,
+                                dst_project=dst_project,
+                                dst_location=dst_location,
+                                project_number=target_inv.project_number,
+                            )
+                            draft_norm = canonicalize_for_diff(
+                                draft_wf,
+                                src_project=dst_project,
+                                src_location=dst_location,
+                                dst_project=dst_project,
+                                dst_location=dst_location,
+                                project_number=target_inv.project_number,
+                            )
+                            if diff_canonical_resources(draft_norm, live_norm):
+                                plan.warnings.append(
+                                    BundleWarning(
+                                        severity="warning",
+                                        resource_name=existing_name,
+                                        code="UNPUBLISHED_WORKFLOW_DRAFT",
+                                        message=(
+                                            f"Target workflow '{display}' has "
+                                            "unpublished DRAFT edits differing "
+                                            "from LIVE; updating will "
+                                            "overwrite the draft."
+                                        ),
+                                    ))
+                    except ApiError:
+                        pass
 
                 if preserve_target_fields:
                     apply_preserve_target_fields(desired_payload,

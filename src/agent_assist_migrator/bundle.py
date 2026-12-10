@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import io
 import json
 from pathlib import Path
-from typing import Any
+import subprocess
+import tarfile
+import tempfile
+from typing import Any, Optional, Union
 
 from agent_assist_migrator.models import (
     BundleManifest,
@@ -159,11 +163,84 @@ def _load_dir_items(section_dir: Path) -> list[dict[str, Any]]:
     return [_read_json(p) for p in sorted(section_dir.glob("*.json"))]
 
 
-def load_bundle(bundle_path: Path) -> ConfigBundle:
-    """Loads a ``ConfigBundle`` from a directory or single ``.json`` file.
+def _load_git_bundle(
+    spec: str,
+    repo_dir: Optional[Path] = None,
+) -> ConfigBundle:
+    """Loads a ``ConfigBundle`` read-only from ``git:<ref>[:<path>]``."""
+    raw = spec[len("git:"):].strip()
+    if not raw:
+        raise ValueError("Empty git bundle spec; expected git:<ref>[:<path>].")
+    if ":" in raw:
+        ref, subpath = raw.split(":", 1)
+        subpath = subpath.strip().lstrip("/")
+    else:
+        ref, subpath = raw, ""
+
+    if not ref:
+        raise ValueError(f"Missing git ref in {spec!r}.")
+    if subpath and (".." in Path(subpath).parts):
+        raise ValueError(f"Path traversal not allowed in git spec: {spec!r}")
+
+    cwd = str(repo_dir) if repo_dir is not None else None
+    verify = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify.returncode != 0:
+        err_msg = (verify.stderr or "").strip()
+        hint = f" ({err_msg})" if err_msg else ""
+        raise ValueError(
+            f"Git ref {ref!r} does not resolve to a commit{hint}.")
+    commit = verify.stdout.strip()
+
+    cmd = ["git", "archive", "--format=tar", commit]
+    if subpath:
+        cmd.append(subpath)
+    archive = subprocess.run(
+        cmd,
+        cwd=cwd,
+        capture_output=True,
+        check=False,
+    )
+    if archive.returncode != 0:
+        err_msg = archive.stderr.decode("utf-8", "replace").strip()
+        raise FileNotFoundError(
+            f"Could not read {spec!r} from git: {err_msg or 'unknown error'}")
+
+    with tempfile.TemporaryDirectory(prefix="aa_git_bundle_") as tmpdir:
+        tmp_root = Path(tmpdir)
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
+            for member in tf.getmembers():
+                member_path = (tmp_root / member.name).resolve()
+                if not str(member_path).startswith(str(tmp_root.resolve())):
+                    raise ValueError(
+                        f"Unsafe archive member path in {spec!r}: {member.name}"
+                    )
+            try:
+                tf.extractall(tmp_root, filter="data")
+            except TypeError:
+                tf.extractall(tmp_root)
+        target = (tmp_root / subpath) if subpath else tmp_root
+        if not target.exists():
+            raise FileNotFoundError(
+                f"Path {subpath!r} not found at git commit {ref!r}.")
+        return load_bundle(target)
+
+
+def load_bundle(
+    bundle_path: Union[Path, str],
+    repo_dir: Optional[Path] = None,
+) -> ConfigBundle:
+    """Loads a ``ConfigBundle`` from a directory, ``.json`` file, or ``git:<ref>``.
 
     Args:
-        bundle_path: Path to bundle directory or ``.json`` bundle file.
+        bundle_path: Path to bundle directory, ``.json`` bundle file, or
+            ``git:<ref>[:<subpath>]`` specification.
+        repo_dir: Optional Git repository root when loading ``git:<ref>``.
 
     Returns:
         Loaded ``ConfigBundle``.
@@ -171,6 +248,10 @@ def load_bundle(bundle_path: Path) -> ConfigBundle:
     Raises:
         FileNotFoundError: If ``bundle_path`` does not exist.
     """
+    raw_str = str(bundle_path)
+    if raw_str.startswith("git:"):
+        return _load_git_bundle(raw_str, repo_dir=repo_dir)
+    bundle_path = Path(bundle_path)
     if not bundle_path.exists():
         raise FileNotFoundError(f"Bundle path does not exist: {bundle_path}")
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -268,7 +269,7 @@ def test_live_synthetic_roundtrip_and_teardown(tmp_path: Path) -> None:
                             "title": "Run Verification Subflow",
                             "type": "NESTED_WORKFLOW",
                             "nestedWorkflow": {
-                                "companionAgentWorkflow": src_wf_child,
+                                "workflow": src_wf_child,
                             },
                             "transitions": [{
                                 "targetStepId": "step-end"
@@ -445,8 +446,8 @@ def test_live_synthetic_roundtrip_and_teardown(tmp_path: Path) -> None:
                 fetched_parent = dst_client.get_workflow(dst_wf)
                 nested_step = next(s for s in fetched_parent.get("steps", [])
                                    if s.get("type") == "NESTED_WORKFLOW")
-                assert (nested_step["nestedWorkflow"]["companionAgentWorkflow"]
-                        == dst_child)
+                assert (nested_step["nestedWorkflow"]["workflow"] ==
+                        dst_child)
             fetched_ca = dst_client.get_companion_agent(dst_ca)
             assert (fetched_ca["companionAgentWorkflowSpecs"][0]["workflow"] ==
                     dst_wf)
@@ -755,6 +756,245 @@ def test_live_bpmn_convert_validate_and_batch_import(tmp_path: Path) -> None:
                 assert any(s.get("type") == "SYSTEM_ACTION" for s in steps)
                 assert any(s.get("id") == "task_sub__s_verify" for s in steps)
         assert wf_created == 1
+    finally:
+        errs = _teardown_resources(dst_client, created)
+        if errs:
+            pytest.fail(f"Teardown errors: {errs}")
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not DST_PROJECT, reason=_SKIP_REASON)
+def test_live_bpmn_nested_workflows_roundtrip(tmp_path: Path) -> None:
+    """Single-project live test: BPMN -> NESTED_WORKFLOW -> publish -> clone.
+
+    Runs entirely against ``AA_MIGRATE_DST_PROJECT`` so only one allowlisted
+    project is required. Verifies:
+      1. ``convert-bpmn`` without ``--inline-subflows`` emits valid
+         ``NESTED_WORKFLOW`` steps using ``nestedWorkflow.workflow``.
+      2. ``workflow validate`` and ``convert-bpmn --verify`` pass offline.
+      3. ``workflow import-batch --publish --companion-agent`` creates and
+         publishes the child LIVE before the parent, and attaches ONLY the
+         top-level parent to the CompanionAgent.
+      4. ``export --workflow <parent>`` automatically discovers the nested
+         child, and same-project ``import --on-conflict create-new
+         --no-preserve-ids`` rewrites ``nestedWorkflow.workflow`` to the
+         cloned child.
+      5. Server delete protection rejects deleting a child workflow while its
+         parent still references it, and reverse-order teardown cleans up.
+    """
+    run_id = f"aa-nested-{uuid.uuid4().hex[:8]}"
+    dst_client = DialogflowRestClient(
+        DST_PROJECT,
+        LOCATION,
+        auth_mode=AUTH_MODE  # type: ignore[arg-type]
+    )
+    xml_dir = tmp_path / "bpmn_in"
+    json_dir = tmp_path / "wf_json"
+    bundle_dir = tmp_path / "exported_bundle"
+    clone_state = tmp_path / "clone_state.json"
+    xml_dir.mkdir()
+
+    created: list[tuple[str, str]] = []
+    try:
+        # 1. Create a synthetic CompanionAgent to verify top-level attachment.
+        ca_res = dst_client.create_companion_agent(
+            {
+                "displayName": f"{run_id}-ca",
+                "description": "Synthetic nested-workflow BPMN test agent.",
+                "skillConfigs": [{
+                    "skillTriggeringEvent": "END_OF_UTTERANCE",
+                    "guidanceSkillConfig": {
+                        "overarchingGuidance": (
+                            "Assist the representative concisely. "
+                            "Do not trigger on greetings or goodbyes."),
+                    },
+                }],
+            },
+            agent_id=f"{run_id}-ca",
+        )
+        ca_name = ca_res["name"]
+        created.append(("companion_agent", ca_name))
+
+        # 2. Author parent + child BPMN XMLs (with link, chained gateway,
+        #    setvar folding, and preserved HTML URL).
+        sub_uuid = "1.nested-live-child-0001"
+        sub_file = xml_dir / f"{sub_uuid}.xml"
+        sub_file.write_text(
+            f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_Child" name="{run_id}-child" processid="{sub_uuid}">
+    <bpmn:startEvent id="c_start" />
+    <bpmn:task id="c_verify" name="Verify Caller" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Confirm caller identity per <a href="https://docs.example.com/verify">Verification Guide</a>.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:endEvent id="c_end" />
+    <bpmn:sequenceFlow id="cf1" sourceRef="c_start" targetRef="c_verify" />
+    <bpmn:sequenceFlow id="cf2" sourceRef="c_verify" targetRef="c_end" />
+  </bpmn:process>
+</bpmn:definitions>
+""",
+            encoding="utf-8",
+        )
+
+        b64_sub = base64.b64encode(sub_uuid.encode("utf-8")).decode("ascii")
+        parent_file = xml_dir / f"{run_id}-parent.xml"
+        parent_file.write_text(
+            f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_Parent" name="{run_id}-parent" processid="1.nested-live-parent">
+    <bpmn:serachDescriptionEn><![CDATA[Live BPMN nested-workflow roundtrip test.]]></bpmn:serachDescriptionEn>
+    <bpmn:startEvent id="p_start" />
+    <bpmn:task id="p_ask" name="Check Account" type="multi">
+      <bpmn:stepQuestionEn><![CDATA[<p>Is the caller an existing customer?</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepSignalsEn><![CDATA[<p id='yes'>Yes</p><p id='no'>No</p>]]></bpmn:stepSignalsEn>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw1" />
+    <bpmn:task id="sv_existing" name="Set Existing" type="setvar" variable="existing" value="y" />
+    <bpmn:exclusiveGateway id="gw2" />
+    <bpmn:task id="p_nested" name="Run Verification" type="link" signalvalues="{b64_sub}" />
+    <bpmn:task id="p_new" name="New Customer Info" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Share onboarding options.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:endEvent id="p_end" />
+    <bpmn:sequenceFlow id="pf1" sourceRef="p_start" targetRef="p_ask" />
+    <bpmn:sequenceFlow id="pf2" sourceRef="p_ask" targetRef="gw1" />
+    <bpmn:sequenceFlow id="pf3" sourceRef="gw1" targetRef="sv_existing" condition="tw.local.answer%3D%3D%22yes%22" />
+    <bpmn:sequenceFlow id="pf4" sourceRef="gw1" targetRef="p_new" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="pf5" sourceRef="sv_existing" targetRef="gw2" />
+    <bpmn:sequenceFlow id="pf6" sourceRef="gw2" targetRef="p_nested" condition="tw.local.existing%3D%3D%22y%22" />
+    <bpmn:sequenceFlow id="pf7" sourceRef="p_nested" targetRef="p_end" />
+    <bpmn:sequenceFlow id="pf8" sourceRef="p_new" targetRef="p_end" />
+  </bpmn:process>
+</bpmn:definitions>
+""",
+            encoding="utf-8",
+        )
+
+        # 3. Convert WITHOUT --inline-subflows, validate, and --verify.
+        assert main([
+            "convert-bpmn",
+            str(parent_file),
+            str(sub_file),
+            "--out",
+            str(json_dir),
+            "--project",
+            DST_PROJECT,
+            "--location",
+            LOCATION,
+        ]) == 0
+        assert main(["workflow", "validate", str(json_dir)]) == 0
+        assert main([
+            "convert-bpmn",
+            str(parent_file),
+            str(sub_file),
+            "--verify",
+            str(json_dir),
+        ]) == 0
+
+        # 4. Batch-import, publish LIVE, and attach to synthetic CompanionAgent.
+        assert main([
+            "workflow",
+            "import-batch",
+            str(json_dir),
+            "--project",
+            DST_PROJECT,
+            "--location",
+            LOCATION,
+            "--publish",
+            "--companion-agent",
+            ca_name,
+            "--yes",
+            "--auth-mode",
+            AUTH_MODE,
+        ]) == 0
+
+        child_name = ""
+        parent_name = ""
+        for wf in dst_client.list_workflows():
+            if wf.get("displayName") == f"{run_id}-child":
+                child_name = wf["name"]
+            elif wf.get("displayName") == f"{run_id}-parent":
+                parent_name = wf["name"]
+        assert child_name, "Nested child workflow not found in target project"
+        assert parent_name, "Parent workflow not found in target project"
+        # Record child before parent so reverse teardown deletes parent first.
+        created.append(("workflow", child_name))
+        created.append(("workflow", parent_name))
+
+        # 5. Verify live parent has NESTED_WORKFLOW -> child & CA attaches only
+        #    the top-level parent.
+        live_parent = dst_client.get_workflow(parent_name, version_type="LIVE")
+        nested_step = next(
+            (s for s in live_parent.get("steps", [])
+             if s.get("type") == "NESTED_WORKFLOW"),
+            None,
+        )
+        assert nested_step is not None
+        assert nested_step["nestedWorkflow"]["workflow"] == child_name
+
+        fetched_ca = dst_client.get_companion_agent(ca_name)
+        attached_wfs = [
+            s["workflow"]
+            for s in fetched_ca.get("companionAgentWorkflowSpecs", [])
+        ]
+        assert parent_name in attached_wfs
+        assert child_name not in attached_wfs
+
+        # 6. Export parent alone -> crawler must pull child -> clone back into
+        #    same project with new IDs and verify nestedWorkflow.workflow
+        #    rewriting.
+        assert main([
+            "export",
+            "--project",
+            DST_PROJECT,
+            "--location",
+            LOCATION,
+            "--workflow",
+            parent_name,
+            "--out",
+            str(bundle_dir),
+            "--auth-mode",
+            AUTH_MODE,
+        ]) == 0
+        assert main([
+            "import",
+            "--bundle",
+            str(bundle_dir),
+            "--target-project",
+            DST_PROJECT,
+            "--target-location",
+            LOCATION,
+            "--on-conflict",
+            "create-new",
+            "--no-preserve-ids",
+            "--publish-workflows",
+            "--yes",
+            "--state-out",
+            str(clone_state),
+            "--auth-mode",
+            AUTH_MODE,
+        ]) == 0
+
+        clone_map = json.loads(clone_state.read_text(encoding="utf-8"))
+        cloned_child = clone_map["resources"].get(child_name, "")
+        cloned_parent = clone_map["resources"].get(parent_name, "")
+        assert cloned_child and cloned_child != child_name
+        assert cloned_parent and cloned_parent != parent_name
+        created.append(("workflow", cloned_child))
+        created.append(("workflow", cloned_parent))
+
+        live_cloned_parent = dst_client.get_workflow(
+            cloned_parent, version_type="LIVE")
+        cloned_nested = next(
+            s for s in live_cloned_parent.get("steps", [])
+            if s.get("type") == "NESTED_WORKFLOW")
+        assert cloned_nested["nestedWorkflow"]["workflow"] == cloned_child
+
+        # 7. Verify delete protection: child cannot be deleted while parent
+        #    still references it.
+        if not SKIP_TEARDOWN:
+            with pytest.raises(ApiError):
+                dst_client.delete_workflow(child_name)
     finally:
         errs = _teardown_resources(dst_client, created)
         if errs:

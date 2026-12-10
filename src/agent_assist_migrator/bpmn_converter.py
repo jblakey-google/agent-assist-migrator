@@ -17,14 +17,31 @@ from agent_assist_migrator.workflow_validator import (
     validate_workflow_batch,
 )
 
-_PASSTHROUGH_TAGS = frozenset({
-    "exclusiveGateway",
+_EXCLUSIVE_GATEWAY_TAGS = frozenset({"exclusiveGateway"})
+_UNSUPPORTED_GATEWAY_TAGS = frozenset({
     "inclusiveGateway",
     "parallelGateway",
     "eventBasedGateway",
 })
+_PASSTHROUGH_TAGS = _EXCLUSIVE_GATEWAY_TAGS | _UNSUPPORTED_GATEWAY_TAGS
 
 _BOILERPLATE_TASK_NAMES = frozenset({"initialize bo variables"})
+_RESERVED_STEP_IDS = frozenset({"__END__"})
+_INTRANET_URL_RE = re.compile(
+    r"https?://[^\s)\"'>]*(?:\.int\.|\.icn\b|\.corp\.|\.internal\b)",
+    re.IGNORECASE,
+)
+_HTTP_URL_RE = re.compile(r"https?://[^\s)\"'>]+", re.IGNORECASE)
+_AGENT_CONTEXT_VAR_RE = re.compile(
+    r"\b(?:[A-Za-z0-9_]*agent(?:Segment|Role|Team|Group|Skill|Profile|Type)"
+    r"|userRole|skillGroup|queueName|departmentCode)\b",
+    re.IGNORECASE,
+)
+_SETVAR_ASSIGN_RE = re.compile(
+    r"(?:tw\.local\.)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*"
+    r"(?:\"([^\"]*)\"|'([^']*)'|(true|false|-?\d+(?:\.\d+)?))\b",
+    re.IGNORECASE,
+)
 
 _TW_EQ_RE = re.compile(
     r'tw\.local\.([A-Za-z0-9_.]+)\s*(==|!=)\s*(?:"([^"]*)"|\'([^\']*)\')')
@@ -52,29 +69,67 @@ _NL_FORBIDDEN_WORD_RE = re.compile(
 
 
 class _HtmlTextExtractor(HTMLParser):
-    """Minimal stdlib HTML-to-text converter preserving list structure."""
+    """Minimal stdlib HTML-to-text converter keeping links & lists."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._chunks: list[str] = []
+        self._link_stack: list[tuple[str, list[str]]] = []
+
+    def _emit(self, text: str) -> None:
+        if self._link_stack:
+            self._link_stack[-1][1].append(text)
+        else:
+            self._chunks.append(text)
 
     def handle_starttag(self, tag: str,
                         attrs: list[tuple[str, Optional[str]]]) -> None:
-        del attrs
         low = tag.lower()
+        if low == "a":
+            href = ""
+            for k, v in attrs:
+                if k.lower() == "href" and v:
+                    candidate = v.strip()
+                    if candidate and not candidate.lower().startswith(
+                            "javascript:"):
+                        href = candidate
+                    break
+            self._link_stack.append((href, []))
+            return
         if low in ("br", "p", "div"):
-            self._chunks.append("\n")
+            self._emit("\n")
         elif low == "li":
-            self._chunks.append("\n- ")
+            self._emit("\n- ")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() in ("p", "div", "ul", "ol"):
-            self._chunks.append("\n")
+        low = tag.lower()
+        if low == "a" and self._link_stack:
+            href, label_chunks = self._link_stack.pop()
+            label = re.sub(r"[ \t]+", " ", "".join(label_chunks)).strip()
+            if href and label and label != href:
+                self._emit(f"[{label}]({href})")
+            elif href:
+                self._emit(href)
+            elif label:
+                self._emit(label)
+            return
+        if low in ("p", "div", "ul", "ol"):
+            self._emit("\n")
 
     def handle_data(self, data: str) -> None:
-        self._chunks.append(data)
+        self._emit(data)
 
     def text(self) -> str:
+        # Flush any unclosed <a> tags safely.
+        while self._link_stack:
+            href, label_chunks = self._link_stack.pop()
+            label = re.sub(r"[ \t]+", " ", "".join(label_chunks)).strip()
+            if href and label and label != href:
+                self._chunks.append(f"[{label}]({href})")
+            elif href:
+                self._chunks.append(href)
+            elif label:
+                self._chunks.append(label)
         raw = "".join(self._chunks).replace("\xa0", " ")
         lines = [
             re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()
@@ -97,7 +152,9 @@ def sanitize_id(value: str, fallback: str = "step") -> str:
     """Sanitizes step/variable/workflow IDs, removing disallowed '/' chars."""
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", value.replace("/",
                                                             "_")).strip("_")
-    return cleaned or fallback
+    if not cleaned or cleaned in _RESERVED_STEP_IDS:
+        return fallback
+    return cleaned
 
 
 def _local_tag(elem: ET.Element) -> str:
@@ -248,23 +305,135 @@ def _normalize_nl_condition(nl: str) -> str:
     return stripped
 
 
+def _extract_setvar_assignments(elem: ET.Element) -> dict[str, str]:
+    """Extracts constant ``var = literal`` assignments from a setvar task."""
+    assignments: dict[str, str] = {}
+    var_attr = (elem.attrib.get("variable") or "").strip()
+    val_attr = (elem.attrib.get("value") or "").strip()
+    if var_attr and val_attr:
+        assignments[sanitize_id(var_attr, "var")] = val_attr
+
+    texts: list[str] = []
+    b64_sig = (elem.attrib.get("signalvalues") or "").strip()
+    if b64_sig:
+        decoded = _decode_b64_text(b64_sig)
+        if decoded:
+            texts.append(decoded)
+    name_attr = (elem.attrib.get("name") or "").strip()
+    if name_attr:
+        texts.append(name_attr)
+    for child in elem:
+        if child.text and child.text.strip():
+            texts.append(clean_html_text(child.text))
+
+    for blob in texts:
+        for var_raw, dq, sq, scalar in _SETVAR_ASSIGN_RE.findall(blob):
+            val = dq if dq != "" else (sq if sq != "" else scalar)
+            assignments[sanitize_id(var_raw, "var")] = val
+    return assignments
+
+
+def _eval_tw_clause_against_env(
+    clause: str,
+    env: dict[str, str],
+) -> Optional[bool]:
+    """Evaluates a simple ``tw.local.*`` equality clause against env."""
+    if not env:
+        return None
+    eq_m = _TW_EQ_RE.fullmatch(clause.strip())
+    if eq_m:
+        var_raw, op, dq_val, sq_val = eq_m.groups()
+        key = sanitize_id(var_raw, "var")
+        if key not in env:
+            return None
+        val = dq_val if dq_val is not None else (sq_val or "")
+        actual = env[key]
+        return (actual == val) if op == "==" else (actual != val)
+    cmp_m = _TW_CMP_RE.fullmatch(clause.strip())
+    if cmp_m:
+        var_raw, op, scalar = cmp_m.groups()
+        key = sanitize_id(var_raw, "var")
+        if key not in env or op not in ("==", "!="):
+            return None
+        actual = env[key].lower()
+        target = scalar.lower()
+        return (actual == target) if op == "==" else (actual != target)
+    return None
+
+
+def _fold_condition_with_setvars(
+    raw_cond: str,
+    env: dict[str, str],
+) -> tuple[bool, str]:
+    """Constant-folds ``setvar`` assignments into a raw BPMN condition.
+
+    Returns ``(is_possible, folded_raw_cond)``. When ``is_possible`` is False,
+    the branch is provably unreachable under ``env`` and should be pruned.
+    """
+    stripped = raw_cond.strip()
+    if not stripped or not env or stripped.upper() == "DEFAULT":
+        return True, stripped
+    decoded = urllib.parse.unquote(stripped).replace("\r",
+                                                     " ").replace("\n", " ")
+    if "||" in decoded:
+        # Don't partially fold OR expressions unless single-clause.
+        return True, stripped
+    parts = [p.strip() for p in re.split(r"\s*&&\s*", decoded) if p.strip()]
+    kept: list[str] = []
+    for part in parts:
+        res = _eval_tw_clause_against_env(part, env)
+        if res is False:
+            return False, ""
+        if res is True:
+            continue
+        kept.append(part)
+    if not kept:
+        return True, ""
+    return True, " && ".join(kept)
+
+
+def _combine_chained_conditions(upstream: str, downstream: str) -> str:
+    """Combines upstream and downstream raw gateway conditions via ``&&``."""
+    up = urllib.parse.unquote(upstream.strip()).replace("\r",
+                                                        " ").replace("\n", " ")
+    dn = urllib.parse.unquote(downstream.strip()).replace("\r", " ").replace(
+        "\n", " ")
+    up_is_def = up.upper() == "DEFAULT"
+    dn_is_def = dn.upper() == "DEFAULT"
+    if not up and not dn:
+        return ""
+    if up_is_def and dn_is_def:
+        return "DEFAULT"
+    if not up or up_is_def:
+        return dn
+    if not dn or dn_is_def:
+        return up
+    if up == dn:
+        return up
+    return f"{up} && {dn}"
+
+
 def _parse_condition(
     raw_cond: str,
     edge_name: str,
     decision_var: Optional[str],
-) -> tuple[bool, Optional[dict[str, Any]]]:
-    """Converts BPMN condition/edge name into ``(is_default, CA cond)``."""
+) -> tuple[bool, Optional[dict[str, Any]], Optional[tuple[str, str, str]]]:
+    """Converts BPMN condition/edge name into ``(is_default, CA cond, gap)``."""
     stripped = raw_cond.strip()
     if stripped.upper() == "DEFAULT" or edge_name.lower().endswith("default"):
-        return True, None
+        return True, None, None
 
     decoded = urllib.parse.unquote(stripped).replace("\r",
                                                      " ").replace("\n", " ")
     if not decoded:
         nl = _clean_nl_label(edge_name)
         if nl and nl.lower() not in ("end", "continue", "done"):
-            return False, {"variableCondition": _normalize_nl_condition(nl)}
-        return False, None
+            return (
+                False,
+                {"variableCondition": _normalize_nl_condition(nl)},
+                None,
+            )
+        return False, None, None
 
     # Attempt structured tw.local clause translation (up to 3 OR/AND).
     has_or = "||" in decoded
@@ -282,19 +451,43 @@ def _parse_condition(
                 break
             clauses.append(translated)
         if valid_eq and clauses:
-            return False, {"variableCondition": joiner.join(clauses)}
+            return False, {"variableCondition": joiner.join(clauses)}, None
 
     # Complex JS condition (e.g. regex match) -> human-readable NL condition.
     matches = _JS_MATCH_RE.findall(decoded)
     nl_from_edge = _clean_nl_label(edge_name)
     if nl_from_edge:
-        return False, {
-            "variableCondition": _normalize_nl_condition(nl_from_edge)
-        }
+        return (
+            False,
+            {"variableCondition": _normalize_nl_condition(nl_from_edge)},
+            (
+                "complex_condition",
+                "warning",
+                f"Simplified complex condition {decoded!r} using edge label "
+                f"{nl_from_edge!r}.",
+            ),
+        )
     if matches:
         tokens = " / ".join(matches)
-        return False, {"variableCondition": f"Matches {tokens}"}
-    return False, {"variableCondition": "Condition applies"}
+        return (
+            False,
+            {"variableCondition": f"Matches {tokens}"},
+            (
+                "complex_condition",
+                "warning",
+                f"Simplified regex condition {decoded!r} to "
+                f"'Matches {tokens}'.",
+            ),
+        )
+    return (
+        False,
+        {"naturalLanguageCondition": f"[UNRESOLVED] {decoded[:120]}"},
+        (
+            "complex_condition",
+            "error",
+            f"Could not deterministically translate condition: {decoded!r}.",
+        ),
+    )
 
 
 @dataclass
@@ -358,6 +551,8 @@ def convert_bpmn_file(
     process_index: Optional[dict[str, BpmnProcessMeta]] = None,
     workflow_id: Optional[str] = None,
     inline_subflows: bool = False,
+    max_inline_steps: int = 20,
+    max_workflow_steps: int = 80,
     _visited_procs: Optional[set[str]] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Converts one BPMN 2.0 XML file into a ``CompanionAgentWorkflow`` dict.
@@ -429,7 +624,28 @@ def convert_bpmn_file(
                 gateways_count += 1
 
     tool_map = tool_map or {}
+    gaps: list[dict[str, str]] = []
+    recorded_gap_keys: set[tuple[str, str, str]] = set()
+
+    def _record_gap(
+        step_id: str,
+        category: str,
+        severity: str,
+        detail: str,
+    ) -> None:
+        key = (step_id, category, detail)
+        if key in recorded_gap_keys:
+            return
+        recorded_gap_keys.add(key)
+        gaps.append({
+            "step_id": step_id,
+            "category": category,
+            "severity": severity,
+            "detail": detail,
+        })
+
     dropped_ids: set[str] = set()
+    setvar_nodes: dict[str, dict[str, str]] = {}
     for nid, elem in nodes.items():
         if node_tags[nid] not in ("task", "userTask", "serviceTask"):
             continue
@@ -440,28 +656,87 @@ def convert_bpmn_file(
                     tool_map.get(elem.attrib.get("processid", "")))
         if isinstance(override, dict) and override.get("action") == "drop":
             dropped_ids.add(nid)
+            _record_gap(
+                sanitize_id(nid, "step"),
+                "dropped_boilerplate",
+                "info",
+                f"Dropped task {t_name!r} via tool_map action='drop'.",
+            )
         elif t_type == "endlogger":
             dropped_ids.add(nid)
+            _record_gap(
+                sanitize_id(nid, "step"),
+                "dropped_boilerplate",
+                "info",
+                f"Dropped endLogger task {t_name!r}.",
+            )
         elif (t_name.lower() in _BOILERPLATE_TASK_NAMES and
               len(out_flows.get(nid, [])) <= 1):
             dropped_ids.add(nid)
+            _record_gap(
+                sanitize_id(nid, "step"),
+                "dropped_boilerplate",
+                "info",
+                f"Dropped boilerplate task {t_name!r}.",
+            )
+        elif t_type == "setvar" and not override:
+            dropped_ids.add(nid)
+            assignments = _extract_setvar_assignments(elem)
+            setvar_nodes[nid] = assignments
+            _record_gap(
+                sanitize_id(nid, "step"),
+                "setvar_propagated",
+                "info" if assignments else "warning",
+                (f"Collapsed setvar {t_name!r} with constant assignments "
+                 f"{assignments!r} folded into downstream branches."
+                 if assignments else
+                 f"Collapsed setvar {t_name!r} without parseable constant "
+                 "assignments; verify downstream conditions."),
+            )
 
     def _resolve_edges(
         node_id: str,
         seen: Optional[set[str]] = None,
+        setvar_env: Optional[dict[str, str]] = None,
     ) -> list[dict[str, str]]:
         visited = set(seen or ())
         if node_id in visited:
+            _record_gap(
+                sanitize_id(node_id, "step"),
+                "cycle_edge_removed",
+                "error",
+                f"Broke gateway/passthrough cycle re-entering {node_id!r}.",
+            )
             return []
         visited.add(node_id)
+        curr_env = dict(setvar_env or {})
+        if node_id in setvar_nodes:
+            curr_env.update(setvar_nodes[node_id])
         resolved: list[dict[str, str]] = []
         for edge in out_flows.get(node_id, []):
+            is_possible, folded_cond = _fold_condition_with_setvars(
+                edge["condition"], curr_env)
+            if not is_possible:
+                continue
             tgt = edge["target"]
             ttag = node_tags.get(tgt, "")
+            if ttag in _UNSUPPORTED_GATEWAY_TAGS:
+                branch_targets = [
+                    e["target"] for e in out_flows.get(tgt, [])
+                ]
+                _record_gap(
+                    sanitize_id(tgt, "gateway"),
+                    "unsupported_gateway",
+                    "error",
+                    f"Unsupported {ttag} {tgt!r} with targets "
+                    f"{branch_targets!r}; model async callouts sequentially "
+                    "as trigger + check-result steps.",
+                )
             if ttag in _PASSTHROUGH_TAGS or tgt in dropped_ids:
-                sub_edges = _resolve_edges(tgt, visited)
+                sub_edges = _resolve_edges(tgt, visited, curr_env)
                 for se in sub_edges:
-                    merged_cond = se["condition"] or edge["condition"]
+                    merged_cond = _combine_chained_conditions(
+                        folded_cond, se["condition"])
                     merged_name = se["name"] or edge["name"]
                     resolved.append({
                         "target": se["target"],
@@ -469,7 +744,11 @@ def convert_bpmn_file(
                         "condition": merged_cond,
                     })
             else:
-                resolved.append(edge)
+                resolved.append({
+                    "target": tgt,
+                    "name": edge["name"],
+                    "condition": folded_cond,
+                })
         return resolved
 
     # Collect raw step edges and synthesize start router if startEvent branches.
@@ -577,8 +856,9 @@ def convert_bpmn_file(
                 sa_spec_key = "cesToolSpec"
             else:
                 spec["toolset"] = override["ces_toolset"]
-                if override.get("tool_id"):
-                    spec["toolId"] = override["tool_id"]
+                op_id = override.get("operation_id") or override.get("tool_id")
+                if op_id:
+                    spec["operationId"] = op_id
                 sa_spec_key = "toolsetTool"
             sa_obj: dict[str, Any] = {
                 sa_spec_key: spec,
@@ -627,7 +907,7 @@ def convert_bpmn_file(
                     "type": "NESTED_WORKFLOW",
                     "title": t_name[:80],
                     "nestedWorkflow": {
-                        "companionAgentWorkflow": (
+                        "workflow": (
                             f"projects/{project_id}/locations/{location}/"
                             f"companionAgentWorkflows/{linked_meta.workflow_id}"
                         ),
@@ -658,6 +938,56 @@ def convert_bpmn_file(
         # 3. Question / Multi-choice / Yes-No -> INFORMATION_COLLECTION
         if t_type in ("multi", "multichoice", "yesno"):
             options = _parse_choice_options(elem, lang, b64_sig)
+            # Single-signal "continue" multi steps stall calls if mapped to
+            # INFORMATION_COLLECTION; route them to INFORMATIONAL_MESSAGE or
+            # MANUAL_ACTION instead.
+            if (t_type == "multi" and len(options) == 1 and
+                    options[0][0].lower() == "continue" and
+                    len(step_edges) <= 1):
+                if _INTRANET_URL_RE.search(combined_text):
+                    stats["manual_actions"] += 1
+                    steps_map[sid] = {
+                        "id": sid,
+                        "type": "MANUAL_ACTION",
+                        "title": t_name[:80],
+                        "actions": [{
+                            "humanAgentAction": {
+                                "manualExternalSystemAction": {
+                                    "displayDetails": {
+                                        "content": combined_text or t_name,
+                                        "enableMarkdown": True,
+                                    }
+                                }
+                            }
+                        }],
+                    }
+                else:
+                    steps_map[sid] = {
+                        "id": sid,
+                        "type": "INFORMATIONAL_MESSAGE",
+                        "title": t_name[:80],
+                        "actions": [{
+                            "humanAgentAction": {
+                                "informationalResponseAction": {
+                                    "messageSuggestionConfig": {
+                                        "content": combined_text or t_name,
+                                    }
+                                }
+                            }
+                        }],
+                    }
+                continue
+
+            if _INTRANET_URL_RE.search(combined_text):
+                _record_gap(
+                    sid,
+                    "intranet_url_in_customer_text",
+                    "warning",
+                    "Step contains internal/intranet URL(s); separate agent "
+                    "links into MANUAL_ACTION displayDetails so they never "
+                    "leak into customer message suggestions.",
+                )
+
             var_name = sanitize_id(
                 f"{sid}_answer" if len(options) != 2 else f"{sid}_choice",
                 "answer")
@@ -715,6 +1045,14 @@ def convert_bpmn_file(
 
         # 4. Info step -> INFORMATIONAL_MESSAGE
         if t_type == "info":
+            if _INTRANET_URL_RE.search(combined_text):
+                _record_gap(
+                    sid,
+                    "intranet_url_in_customer_text",
+                    "warning",
+                    "INFORMATIONAL_MESSAGE contains internal/intranet URL(s); "
+                    "separate agent links into MANUAL_ACTION displayDetails.",
+                )
             steps_map[sid] = {
                 "id":
                     sid,
@@ -734,7 +1072,7 @@ def convert_bpmn_file(
             }
             continue
 
-        # 5. Default function/setvar/external task -> inlined or MANUAL_ACTION
+        # 5. Default function/external task -> inlined or MANUAL_ACTION
         sub_meta = (process_index or {}).get(sub_proc_uuid)
         if (inline_subflows and not override and sub_meta and
                 sub_meta.process_id != proc_id and
@@ -744,6 +1082,25 @@ def convert_bpmn_file(
             continue
 
         stats["manual_actions"] += 1
+        if t_type in ("function", "auto", ""):
+            if len(step_edges) > 1:
+                _record_gap(
+                    sid,
+                    "branching_unmapped_function",
+                    "warning",
+                    f"Unmapped {t_type or 'function'} task {t_name!r} has "
+                    f"{len(step_edges)} outgoing edges; convert to "
+                    "INFORMATION_COLLECTION or map to a SYSTEM_ACTION "
+                    "(ManualAction.variables is ignored at runtime).",
+                )
+            else:
+                _record_gap(
+                    sid,
+                    "unmapped_tool",
+                    "info",
+                    f"Unmapped {t_type or 'function'} task {t_name!r} "
+                    "emitted as MANUAL_ACTION.",
+                )
         toolkit_note = f" [{toolkit}]" if toolkit else ""
         details = combined_text or f"Perform task{toolkit_note}: {t_name}"
         steps_map[sid] = {
@@ -757,7 +1114,8 @@ def convert_bpmn_file(
                 "humanAgentAction": {
                     "manualExternalSystemAction": {
                         "displayDetails": {
-                            "content": details
+                            "content": details,
+                            "enableMarkdown": True,
                         },
                     }
                 }
@@ -791,9 +1149,35 @@ def convert_bpmn_file(
                 norm_tgt = "end"
             if norm_tgt == sid:
                 stats["cycles_broken"] += 1
+                _record_gap(
+                    sid,
+                    "cycle_edge_removed",
+                    "error",
+                    f"Removed self-loop edge {sid!r} -> {sid!r} "
+                    f"(condition={edge['condition'] or edge['name']!r}).",
+                )
                 continue
-            is_def, cond = _parse_condition(edge["condition"], edge["name"],
-                                            decision_var)
+            is_def, cond, cond_gap = _parse_condition(edge["condition"],
+                                                      edge["name"],
+                                                      decision_var)
+            if cond_gap:
+                _record_gap(sid, cond_gap[0], cond_gap[1], cond_gap[2])
+            if isinstance(cond, dict):
+                cond_expr = str(
+                    cond.get("variableCondition") or
+                    cond.get("naturalLanguageCondition") or "")
+                agent_ctx_hits = sorted(
+                    set(_AGENT_CONTEXT_VAR_RE.findall(cond_expr)))
+                if agent_ctx_hits:
+                    _record_gap(
+                        sid,
+                        "agent_context_condition",
+                        "warning",
+                        f"Condition {cond_expr!r} tests agent/session "
+                        f"attribute(s) {agent_ctx_hits!r} rather than caller "
+                        "input; inject via conversation context, split "
+                        "workflows per team, or add an agent-selection step.",
+                    )
             grouped.setdefault(norm_tgt, []).append(
                 (is_def, cond, edge["name"]))
 
@@ -811,10 +1195,20 @@ def convert_bpmn_file(
                         default_seen = True
                         transitions.append({"targetStepId": norm_tgt})
                     else:
+                        _record_gap(
+                            sid,
+                            "ambiguous_chained_default",
+                            "error",
+                            f"Multiple DEFAULT edges on step {sid!r}; "
+                            f"secondary default to {norm_tgt!r} needs an "
+                            "explicit condition.",
+                        )
                         transitions.append({
                             "targetStepId": norm_tgt,
                             "condition": {
-                                "variableCondition": f"Route to {norm_tgt}"
+                                "naturalLanguageCondition":
+                                    f"[UNRESOLVED] Secondary default to "
+                                    f"{norm_tgt}"
                             },
                         })
                 elif len(conds) == 1:
@@ -847,10 +1241,20 @@ def convert_bpmn_file(
                             else:
                                 nl_parts.append(_clean_nl_label(en))
                         joined = " or ".join(p for p in nl_parts if p)
-                        merged = {
-                            "variableCondition": (joined or
-                                                  f"Route to {norm_tgt}")
-                        }
+                        if joined:
+                            merged = {"variableCondition": joined}
+                        else:
+                            _record_gap(
+                                sid,
+                                "complex_condition",
+                                "error",
+                                f"Merged multi-edge condition to {norm_tgt!r} "
+                                "could not be simplified cleanly.",
+                            )
+                            merged = {
+                                "naturalLanguageCondition":
+                                    f"[UNRESOLVED] Multi-path to {norm_tgt}"
+                            }
                     transitions.append({
                         "targetStepId": norm_tgt,
                         "condition": merged,
@@ -860,10 +1264,20 @@ def convert_bpmn_file(
                         default_seen = True
                         transitions.append({"targetStepId": norm_tgt})
                     else:
+                        _record_gap(
+                            sid,
+                            "ambiguous_chained_default",
+                            "error",
+                            f"Multiple unlabelled edges on step {sid!r}; "
+                            f"edge to {norm_tgt!r} needs an explicit "
+                            "condition.",
+                        )
                         transitions.append({
                             "targetStepId": norm_tgt,
                             "condition": {
-                                "variableCondition": f"Route to {norm_tgt}"
+                                "naturalLanguageCondition":
+                                    f"[UNRESOLVED] Unlabelled branch to "
+                                    f"{norm_tgt}"
                             },
                         })
             # Guarantee SYSTEM_ACTION branching steps always have an
@@ -883,6 +1297,7 @@ def convert_bpmn_file(
         seen_procs = set(_visited_procs or set())
         if proc_id:
             seen_procs.add(proc_id)
+        inlined_proc_ids: set[str] = set()
         for sub_sid, sub_meta in list(subflow_targets.items()):
             parent_step = steps_map.get(sub_sid)
             if not parent_step:
@@ -891,7 +1306,38 @@ def convert_bpmn_file(
                 "targetStepId": "end"
             }]
             fallback_next = parent_next[0].get("targetStepId", "end")
-            child_wf, _ = convert_bpmn_file(
+            if sub_meta.process_id in inlined_proc_ids:
+                _record_gap(
+                    sub_sid,
+                    "shared_subflow_not_duplicated",
+                    "error" if len(parent_next) > 1 else "warning",
+                    f"Shared sub-process {sub_meta.display_name!r} "
+                    f"({sub_meta.process_id}) already inlined once in this "
+                    "workflow; map it in tool_map.json or split into a "
+                    "separate workflow.",
+                )
+                steps_map[sub_sid] = {
+                    "id": sub_sid,
+                    "type": "MANUAL_ACTION",
+                    "title": sub_meta.display_name[:80],
+                    "actions": [{
+                        "humanAgentAction": {
+                            "manualExternalSystemAction": {
+                                "displayDetails": {
+                                    "content": (
+                                        f"Follow shared sub-process: "
+                                        f"{sub_meta.display_name} "
+                                        f"({sub_meta.process_id})."),
+                                    "enableMarkdown": True,
+                                }
+                            }
+                        }
+                    }],
+                    "transitions": parent_next,
+                }
+                continue
+
+            child_wf, child_stats = convert_bpmn_file(
                 sub_meta.path,
                 project_id=project_id,
                 location=location,
@@ -899,17 +1345,59 @@ def convert_bpmn_file(
                 tool_map=tool_map,
                 process_index=process_index,
                 inline_subflows=True,
+                max_inline_steps=max_inline_steps,
+                max_workflow_steps=max_workflow_steps,
                 _visited_procs=seen_procs,
             )
             child_steps = [
                 cs for cs in child_wf.get("steps", []) if cs.get("id") != "end"
             ]
+            if (max_inline_steps > 0 and len(child_steps) > max_inline_steps):
+                _record_gap(
+                    sub_sid,
+                    "subflow_over_budget",
+                    "error" if len(parent_next) > 1 else "warning",
+                    f"Sub-process {sub_meta.display_name!r} has "
+                    f"{len(child_steps)} steps (exceeds max_inline_steps="
+                    f"{max_inline_steps}); map in tool_map.json (CXAS "
+                    "AgentTool) or use NESTED_WORKFLOW.",
+                )
+                steps_map[sub_sid] = {
+                    "id": sub_sid,
+                    "type": "MANUAL_ACTION",
+                    "title": sub_meta.display_name[:80],
+                    "actions": [{
+                        "humanAgentAction": {
+                            "manualExternalSystemAction": {
+                                "displayDetails": {
+                                    "content": (
+                                        f"Execute sub-process: "
+                                        f"{sub_meta.display_name} "
+                                        f"({len(child_steps)} steps, over "
+                                        "inline budget)."),
+                                    "enableMarkdown": True,
+                                }
+                            }
+                        }
+                    }],
+                    "transitions": parent_next,
+                }
+                continue
+
             if not child_steps:
                 # Rewire directly around empty subflow.
                 replacement_target = fallback_next
             else:
+                inlined_proc_ids.add(sub_meta.process_id)
                 stats["subflows_inlined"] += 1
                 prefix = f"{sub_sid}__"
+                for cg in child_stats.get("gaps", []):
+                    _record_gap(
+                        f"{prefix}{cg['step_id']}",
+                        cg["category"],
+                        cg["severity"],
+                        cg["detail"],
+                    )
                 child_root = child_wf["rootStepId"]
                 replacement_target = f"{prefix}{child_root}"
                 for cs in child_steps:
@@ -968,6 +1456,13 @@ def convert_bpmn_file(
                 tgt = tr["targetStepId"]
                 if tgt in visiting:
                     stats["cycles_broken"] += 1
+                    _record_gap(
+                        curr,
+                        "cycle_edge_removed",
+                        "error",
+                        f"Removed DFS cycle back-edge {curr!r} -> {tgt!r} "
+                        f"(condition={tr.get('condition')!r}).",
+                    )
                     continue
                 kept_transitions.append(tr)
                 if tgt not in visited:
@@ -984,11 +1479,29 @@ def convert_bpmn_file(
         _dfs_dag(root_step_id)
 
     all_non_end = {k for k in steps_map if k != "end"}
-    pruned = all_non_end - visited
+    pruned = sorted(all_non_end - visited)
     stats["orphans_pruned"] = len(pruned)
+    for orphan_sid in pruned:
+        orphan_step = steps_map.get(orphan_sid, {})
+        _record_gap(
+            orphan_sid,
+            "orphan_subgraph",
+            "warning",
+            f"Unreachable step {orphan_sid!r} "
+            f"(title={orphan_step.get('title', '')!r}) pruned from active DAG.",
+        )
 
     final_steps = [steps_map[sid] for sid in reachable_order if sid in visited]
     stats["step_count"] = len(final_steps)
+    if max_workflow_steps > 0 and len(final_steps) > max_workflow_steps:
+        _record_gap(
+            root_step_id or "workflow",
+            "workflow_step_budget_exceeded",
+            "error",
+            f"Converted workflow has {len(final_steps)} steps, exceeding "
+            f"max_workflow_steps={max_workflow_steps}. Map large sub-processes "
+            "in tool_map.json or split into multiple workflows.",
+        )
 
     workflow_json: dict[str, Any] = {
         "name": (f"projects/{project_id}/locations/{location}/"
@@ -1001,6 +1514,8 @@ def convert_bpmn_file(
     val = validate_workflow(workflow_json, workflow_label=chosen_wf_id)
     stats["validation_errors"] = len(val.errors)
     stats["validation_warnings"] = len(val.warnings)
+    stats["gaps"] = gaps
+    stats["blocking_gaps"] = sum(1 for g in gaps if g["severity"] == "error")
     stats["undeclared_transition_variables"] = sorted({
         i.message for i in val.warnings
         if i.code == "UNDECLARED_TRANSITION_VARIABLE"
@@ -1009,17 +1524,36 @@ def convert_bpmn_file(
 
 
 def _collect_xml_files(input_paths: list[Path]) -> list[Path]:
-    xml_files: list[Path] = []
+    raw_files: list[Path] = []
     for p in input_paths:
         if not p.exists():
             raise FileNotFoundError(f"BPMN input path not found: {p}")
         if p.is_dir():
-            xml_files.extend(sorted(p.glob("*.xml")))
+            raw_files.extend(sorted(p.rglob("*.xml")))
         else:
-            xml_files.append(p)
-    if not xml_files:
+            raw_files.append(p)
+    if not raw_files:
         raise ValueError("No .xml files found in given BPMN input path(s).")
-    return xml_files
+
+    # Deduplicate identical processid across nested folders deterministically.
+    deduped: list[Path] = []
+    seen_pids: set[str] = set()
+    for xml_path in raw_files:
+        pid = ""
+        try:
+            root = ET.parse(xml_path).getroot()
+            for elem in root.iter():
+                if _local_tag(elem) == "process":
+                    pid = (elem.attrib.get("processid") or "").strip()
+                    break
+        except ET.ParseError:
+            pass
+        if pid:
+            if pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+        deduped.append(xml_path)
+    return deduped
 
 
 def generate_tool_map_template(
@@ -1100,6 +1634,8 @@ def convert_bpmn_batch(
     lang: str = "en",
     tool_map_path: Optional[Path] = None,
     inline_subflows: bool = False,
+    max_inline_steps: int = 20,
+    max_workflow_steps: int = 80,
 ) -> dict[str, Any]:
     """Converts BPMN XML file(s) or directories into validated JSON."""
     xml_files = _collect_xml_files(input_paths)
@@ -1124,6 +1660,8 @@ def convert_bpmn_batch(
                 tool_map=tool_map,
                 process_index=proc_index,
                 inline_subflows=inline_subflows,
+                max_inline_steps=max_inline_steps,
+                max_workflow_steps=max_workflow_steps,
                 workflow_id=wf_override,
             )
             wf_id = stats["workflow_id"]
@@ -1156,6 +1694,10 @@ def convert_bpmn_batch(
             sum(s["cycles_broken"] for s in per_file_stats),
         "total_subflows_inlined":
             sum(s["subflows_inlined"] for s in per_file_stats),
+        "total_gaps":
+            sum(len(s.get("gaps", [])) for s in per_file_stats),
+        "blocking_gaps":
+            sum(s.get("blocking_gaps", 0) for s in per_file_stats),
         "batch_errors": [i.__dict__ for i in batch_report.errors],
         "batch_warnings": [i.__dict__ for i in batch_report.warnings],
         "files":
@@ -1165,3 +1707,91 @@ def convert_bpmn_batch(
     report_path.write_text(json.dumps(summary, indent=2) + "\n",
                            encoding="utf-8")
     return summary
+
+
+def _extract_source_urls(xml_paths: list[Path]) -> set[str]:
+    """Extracts all HTTP(S) ``<a href>`` URLs from source BPMN XML files."""
+    urls: set[str] = set()
+    for xml_path in xml_paths:
+        try:
+            root = ET.parse(xml_path).getroot()
+        except ET.ParseError:
+            continue
+        for elem in root.iter():
+            if elem.text and "http" in elem.text.lower():
+                cleaned = clean_html_text(elem.text)
+                for url in _HTTP_URL_RE.findall(cleaned):
+                    urls.add(url.rstrip(".,;:"))
+    return urls
+
+
+def verify_bpmn_conversion(
+    input_paths: list[Path],
+    converted_dir: Path,
+) -> dict[str, Any]:
+    """Deterministically verifies edited workflow JSONs against source BPMNs.
+
+    Checks:
+      1. All converted workflow JSONs pass ``validate_workflow_batch`` with 0
+         errors.
+      2. Zero ``[UNRESOLVED]`` condition sentinels remain.
+      3. Every HTTP(S) URL in source XMLs is retained in converted JSONs or
+         accounted for in ``conversion_report.json`` gaps.
+    """
+    xml_files = _collect_xml_files(input_paths)
+    source_urls = _extract_source_urls(xml_files)
+
+    if not converted_dir.exists() or not converted_dir.is_dir():
+        raise FileNotFoundError(
+            f"Converted workflow directory not found: {converted_dir}")
+
+    wf_files = sorted(
+        p for p in converted_dir.glob("*.json")
+        if p.name != "conversion_report.json")
+    workflows: list[dict[str, Any]] = []
+    labels: list[str] = []
+    unresolved_sentinels: list[dict[str, str]] = []
+    converted_text_blobs: list[str] = []
+
+    for wf_file in wf_files:
+        raw_text = wf_file.read_text(encoding="utf-8")
+        converted_text_blobs.append(raw_text)
+        wf_obj = json.loads(raw_text)
+        workflows.append(wf_obj)
+        labels.append(wf_file.name)
+        for step in wf_obj.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            sid = str(step.get("id") or "")
+            for tr in step.get("transitions") or []:
+                if not isinstance(tr, dict):
+                    continue
+                cond = tr.get("condition")
+                if not isinstance(cond, dict):
+                    continue
+                for val in cond.values():
+                    if isinstance(val, str) and "[UNRESOLVED]" in val:
+                        unresolved_sentinels.append({
+                            "file": wf_file.name,
+                            "step_id": sid,
+                            "condition": val,
+                        })
+
+    report_path = converted_dir / "conversion_report.json"
+    report_text = (report_path.read_text(encoding="utf-8")
+                   if report_path.exists() else "")
+    combined_corpus = "\n".join(converted_text_blobs) + "\n" + report_text
+    missing_urls = sorted(
+        url for url in source_urls if url not in combined_corpus)
+
+    batch_report = validate_workflow_batch(workflows, labels=labels)
+    passed = (bool(workflows) and not batch_report.errors and
+              not unresolved_sentinels and not missing_urls)
+    return {
+        "passed": passed,
+        "workflow_count": len(workflows),
+        "validation_errors": [i.__dict__ for i in batch_report.errors],
+        "validation_warnings": [i.__dict__ for i in batch_report.warnings],
+        "unresolved_sentinels": unresolved_sentinels,
+        "missing_urls": missing_urls,
+    }

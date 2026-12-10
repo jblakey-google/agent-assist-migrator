@@ -319,6 +319,23 @@ def test_repo_bpmn_examples_convert_and_validate_cleanly(
                for s in en_billing["steps"])
     assert any(s["type"] == "SYSTEM_ACTION" for s in en_billing["steps"])
 
+    # Cyclic example converts to a valid DAG and logs cycle_edge_removed gap
+    report = json.loads(
+        (out_dir / "conversion_report.json").read_text("utf-8"))
+    retry_stats = next(
+        s for s in report["files"]
+        if s["workflow_id"] == "identity_verification_retry_en")
+    assert retry_stats["cycles_broken"] == 1
+    assert retry_stats["blocking_gaps"] >= 1
+    assert any(
+        g["category"] == "cycle_edge_removed" and
+        g["severity"] == "error" and
+        g["step_id"] == "task_retry_choice"
+        for g in retry_stats["gaps"]
+    )
+    assert main(["convert-bpmn", str(examples_dir), "--verify",
+                 str(out_dir)]) == 0
+
 
 def test_convert_bpmn_translates_js_string_and_numeric_conditions(
     tmp_path: Path,) -> None:
@@ -453,3 +470,247 @@ def test_convert_bpmn_best_practices_rules_1_to_5(tmp_path: Path) -> None:
                for msg in stats["undeclared_transition_variables"])
     assert not any("balanceOk" in msg
                    for msg in stats["undeclared_transition_variables"])
+
+
+def test_clean_html_text_preserves_markdown_links_and_skips_javascript() -> None:
+    html = (
+        '<p>Open <a href="https://help.example.com/reset">Reset Guide</a> '
+        'or <a href="javascript:void(0)">ignored</a> and '
+        '<a href="https://status.example.com">https://status.example.com</a>.</p>'
+    )
+    cleaned = clean_html_text(html)
+    assert "[Reset Guide](https://help.example.com/reset)" in cleaned
+    assert "javascript:" not in cleaned
+    assert "ignored" in cleaned
+    assert "https://status.example.com" in cleaned
+
+
+def test_convert_bpmn_audit_fixes_chained_gateways_setvar_continue_and_gaps(
+    tmp_path: Path,
+) -> None:
+    xml_path = tmp_path / "audit_flow.xml"
+    xml_path.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_Audit" name="Audit Flow">
+    <bpmn:startEvent id="start_1" />
+    <bpmn:task id="t_continue" name="Continue Step" type="multi" signalvalues="{_b64('continue')}">
+      <bpmn:stepBodyEn><![CDATA[<p>Read <a href="https://docs.example.com/policy">Policy</a>.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:task id="t_ask" name="Check Services" type="multi">
+      <bpmn:stepQuestionEn><![CDATA[<p>Does customer have active services?</p>]]></bpmn:stepQuestionEn>
+      <bpmn:stepSignalsEn><![CDATA[<p id='yes'>Yes</p><p id='no'>No</p>]]></bpmn:stepSignalsEn>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw1" />
+    <bpmn:task id="sv_no" name="Set No Services" type="setvar" variable="existingCustomer" value="n" />
+    <bpmn:exclusiveGateway id="gw2" />
+    <bpmn:parallelGateway id="pgw_async" />
+    <bpmn:task id="t_toolset" name="CRM Lookup" type="function" />
+    <bpmn:task id="t_contact" name="Contact Number" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Open <a href="https://crm.int.example/ticket">Internal CRM</a>.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:task id="t_impossible" name="Impossible Branch" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Should be pruned by setvar folding.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:task id="t_unmapped_branch" name="Unmapped Router" type="function" />
+    <bpmn:exclusiveGateway id="gw_complex" />
+    <bpmn:endEvent id="end_1" />
+
+    <bpmn:sequenceFlow id="f0" sourceRef="start_1" targetRef="t_continue" />
+    <bpmn:sequenceFlow id="f1" sourceRef="t_continue" targetRef="t_ask" />
+    <bpmn:sequenceFlow id="f2" sourceRef="t_ask" targetRef="gw1" />
+    <bpmn:sequenceFlow id="f3" sourceRef="gw1" targetRef="sv_no" condition="tw.local.answer%3D%3D%22no%22" />
+    <bpmn:sequenceFlow id="f4" sourceRef="gw1" targetRef="pgw_async" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="f5" sourceRef="sv_no" targetRef="gw2" />
+    <bpmn:sequenceFlow id="f6" sourceRef="gw2" targetRef="t_contact" condition="tw.local.existingCustomer%3D%3D%22n%22%20%26%26%20tw.local.segment%3D%3D%22Sales%22" />
+    <bpmn:sequenceFlow id="f7" sourceRef="gw2" targetRef="t_impossible" condition="tw.local.existingCustomer%3D%3D%22y%22" />
+    <bpmn:sequenceFlow id="f8" sourceRef="pgw_async" targetRef="t_toolset" />
+    <bpmn:sequenceFlow id="f9" sourceRef="pgw_async" targetRef="t_unmapped_branch" />
+    <bpmn:sequenceFlow id="f10" sourceRef="t_toolset" targetRef="end_1" />
+    <bpmn:sequenceFlow id="f11" sourceRef="t_contact" targetRef="end_1" />
+    <bpmn:sequenceFlow id="f12" sourceRef="t_impossible" targetRef="end_1" />
+    <bpmn:sequenceFlow id="f13" sourceRef="t_unmapped_branch" targetRef="gw_complex" />
+    <bpmn:sequenceFlow id="f14" sourceRef="gw_complex" targetRef="t_contact" condition="customJsFn(tw.local.x) %3E 0" />
+    <bpmn:sequenceFlow id="f15" sourceRef="gw_complex" targetRef="end_1" condition="DEFAULT" />
+  </bpmn:process>
+</bpmn:definitions>""",
+        encoding="utf-8",
+    )
+    tool_map = {
+        "CRM Lookup": {
+            "ces_toolset": "projects/p/locations/us/apps/a/toolsets/crm",
+            "operation_id": "lookupAccount",
+        }
+    }
+    wf, stats = convert_bpmn_file(xml_path, project_id="p", tool_map=tool_map)
+    by_id = {s["id"]: s for s in wf["steps"]}
+
+    # Single-signal "continue" multi maps to INFORMATIONAL_MESSAGE with preserved link
+    assert by_id["t_continue"]["type"] == "INFORMATIONAL_MESSAGE"
+    cont_msg = by_id["t_continue"]["actions"][0]["humanAgentAction"][
+        "informationalResponseAction"]["messageSuggestionConfig"]["content"]
+    assert "[Policy](https://docs.example.com/policy)" in cont_msg
+
+    # Chained gateway + setvar constant folding:
+    # existingCustomer == "n" folds away, keeping answer == "no" AND segment == "Sales",
+    # and impossible branch (existingCustomer == "y") is pruned!
+    ask_trs = {
+        t["targetStepId"]: t.get("condition", {}).get("variableCondition")
+        for t in by_id["t_ask"]["transitions"]
+    }
+    assert ask_trs["t_contact"] == (
+        "t_ask_choice = 'no' AND segment = 'Sales'")
+    assert "t_impossible" not in by_id
+
+    # toolsetTool emits operationId (not toolId)
+    ts_spec = by_id["t_toolset"]["actions"][0]["systemAction"]["toolsetTool"]
+    assert ts_spec["operationId"] == "lookupAccount"
+    assert "toolId" not in ts_spec
+
+    # Gaps explicitly track setvar, unsupported_gateway, intranet URL,
+    # branching_unmapped_function, complex_condition, and orphan_subgraph
+    gap_cats = {g["category"] for g in stats["gaps"]}
+    assert {
+        "setvar_propagated",
+        "unsupported_gateway",
+        "intranet_url_in_customer_text",
+        "branching_unmapped_function",
+        "complex_condition",
+        "orphan_subgraph",
+    }.issubset(gap_cats)
+    assert stats["blocking_gaps"] >= 2
+
+    # Unparsed complex condition uses [UNRESOLVED], never "Condition applies"
+    unmapped_trs = by_id["t_unmapped_branch"]["transitions"]
+    assert any(
+        t.get("condition", {}).get("naturalLanguageCondition", "").startswith(
+            "[UNRESOLVED]")
+        for t in unmapped_trs
+    )
+
+
+def test_convert_bpmn_subflow_budgets_dedup_and_recursive_xml(
+    tmp_path: Path,
+) -> None:
+    sub_uuid = "1.shared-sub-0001"
+    sub_dir = tmp_path / "nested"
+    sub_dir.mkdir()
+    sub_xml_body = f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_Sub" name="Shared Sub" processid="{sub_uuid}">
+    <bpmn:startEvent id="s0" />
+    <bpmn:task id="s1" name="Step 1" type="info"><bpmn:stepBodyEn>One</bpmn:stepBodyEn></bpmn:task>
+    <bpmn:task id="s2" name="Step 2" type="info"><bpmn:stepBodyEn>Two</bpmn:stepBodyEn></bpmn:task>
+    <bpmn:task id="s3" name="Step 3" type="info"><bpmn:stepBodyEn>Three</bpmn:stepBodyEn></bpmn:task>
+    <bpmn:endEvent id="e0" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s0" targetRef="s1" />
+    <bpmn:sequenceFlow id="f2" sourceRef="s1" targetRef="s2" />
+    <bpmn:sequenceFlow id="f3" sourceRef="s2" targetRef="s3" />
+    <bpmn:sequenceFlow id="f4" sourceRef="s3" targetRef="e0" />
+  </bpmn:process>
+</bpmn:definitions>"""
+    # Write duplicate XML in nested folder to verify recursive dedup by processid
+    (tmp_path / "sub.xml").write_text(sub_xml_body, encoding="utf-8")
+    (sub_dir / "sub_dup.xml").write_text(sub_xml_body, encoding="utf-8")
+
+    parent_xml = tmp_path / "parent.xml"
+    parent_xml.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_P" name="Parent Flow" processid="1.parent-9999">
+    <bpmn:startEvent id="ps" />
+    <bpmn:task id="call1" name="Call Sub 1" type="link" signalvalues="{_b64(sub_uuid)}" />
+    <bpmn:task id="call2" name="Call Sub 2" type="link" signalvalues="{_b64(sub_uuid)}" />
+    <bpmn:endEvent id="pe" />
+    <bpmn:sequenceFlow id="pf1" sourceRef="ps" targetRef="call1" />
+    <bpmn:sequenceFlow id="pf2" sourceRef="call1" targetRef="call2" />
+    <bpmn:sequenceFlow id="pf3" sourceRef="call2" targetRef="pe" />
+  </bpmn:process>
+</bpmn:definitions>""",
+        encoding="utf-8",
+    )
+
+    # 1. max_inline_steps=2 blocks inlining the 3-step subflow
+    out_budget = tmp_path / "out_budget"
+    summary_budget = convert_bpmn_batch(
+        [tmp_path],
+        out_budget,
+        inline_subflows=True,
+        max_inline_steps=2,
+        max_workflow_steps=2,
+    )
+    # Only 2 unique processes (parent + 1 deduped sub)
+    assert summary_budget["converted_count"] == 2
+    parent_stats = next(
+        s for s in summary_budget["files"] if s["workflow_id"] == "parent_flow")
+    parent_cats = {g["category"] for g in parent_stats["gaps"]}
+    assert "subflow_over_budget" in parent_cats
+    assert "workflow_step_budget_exceeded" in parent_cats
+
+    # 2. With sufficient max_inline_steps, shared subflow is inlined only once
+    out_dedup = tmp_path / "out_dedup"
+    summary_dedup = convert_bpmn_batch(
+        [tmp_path],
+        out_dedup,
+        inline_subflows=True,
+        max_inline_steps=10,
+    )
+    parent_dedup = next(
+        s for s in summary_dedup["files"] if s["workflow_id"] == "parent_flow")
+    assert parent_dedup["subflows_inlined"] == 1
+    assert any(
+        g["category"] == "shared_subflow_not_duplicated"
+        for g in parent_dedup["gaps"]
+    )
+
+
+def test_convert_bpmn_verify_and_agent_context_condition(
+    tmp_path: Path,
+) -> None:
+    xml_path = tmp_path / "verify_flow.xml"
+    xml_path.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="Process_V" name="Verify Flow">
+    <bpmn:startEvent id="s0" />
+    <bpmn:task id="t_ask" name="Check Team" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>See <a href="https://docs.example.com/guide">Guide</a>.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="gw1" />
+    <bpmn:task id="t_sales" name="Sales Path" type="info">
+      <bpmn:stepBodyEn><![CDATA[<p>Handle sales.</p>]]></bpmn:stepBodyEn>
+    </bpmn:task>
+    <bpmn:endEvent id="e0" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s0" targetRef="t_ask" />
+    <bpmn:sequenceFlow id="f2" sourceRef="t_ask" targetRef="gw1" />
+    <bpmn:sequenceFlow id="f3" sourceRef="gw1" targetRef="t_sales" condition="tw.local.agentSegment%3D%3D%22Sales%22" />
+    <bpmn:sequenceFlow id="f4" sourceRef="gw1" targetRef="e0" condition="DEFAULT" />
+    <bpmn:sequenceFlow id="f5" sourceRef="t_sales" targetRef="e0" />
+  </bpmn:process>
+</bpmn:definitions>""",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_verify"
+    assert main([
+        "convert-bpmn",
+        str(xml_path),
+        "--out",
+        str(out_dir),
+        "--project",
+        "demo-proj",
+    ]) == 0
+
+    report_data = json.loads(
+        (out_dir / "conversion_report.json").read_text(encoding="utf-8"))
+    gaps = report_data["files"][0]["gaps"]
+    assert any(g["category"] == "agent_context_condition" for g in gaps)
+
+    # Clean converted output passes --verify
+    assert main(["convert-bpmn", str(xml_path), "--verify", str(out_dir)]) == 0
+
+    # Stripping a source URL causes --verify to fail
+    wf_path = out_dir / "verify_flow.json"
+    wf_text = wf_path.read_text(encoding="utf-8").replace(
+        "https://docs.example.com/guide", "REMOVED")
+    wf_path.write_text(wf_text, encoding="utf-8")
+    assert main(["convert-bpmn", str(xml_path), "--verify", str(out_dir)]) == 1

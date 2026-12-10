@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
+
+import pytest
 
 from agent_assist_migrator.bundle import (
     generate_mapping_template,
@@ -145,3 +148,37 @@ def test_save_bundle_directory_replaces_stale_files(tmp_path: Path) -> None:
     reloaded = load_bundle(out_dir)
     assert len(reloaded.profiles) == len(bundle.profiles)
     assert len(reloaded.tools) == len(bundle.tools)
+
+
+def test_load_bundle_from_git_ref_and_subpath(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"],
+                   cwd=repo,
+                   check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"],
+                   cwd=repo,
+                   check=True)
+
+    b1 = _sample_bundle()
+    b1.profiles[0]["displayName"] = "Voice EN v1"
+    save_bundle(b1, repo / "bundles" / "prod")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "v1"], cwd=repo, check=True)
+
+    b2 = _sample_bundle()
+    b2.profiles[0]["displayName"] = "Voice EN v2"
+    save_bundle(b2, repo / "bundles" / "prod")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "v2"], cwd=repo, check=True)
+
+    loaded_v1 = load_bundle("git:HEAD~1:bundles/prod", repo_dir=repo)
+    assert loaded_v1.profiles[0]["displayName"] == "Voice EN v1"
+    loaded_v2 = load_bundle("git:HEAD:bundles/prod", repo_dir=repo)
+    assert loaded_v2.profiles[0]["displayName"] == "Voice EN v2"
+
+    with pytest.raises(ValueError, match="Path traversal"):
+        load_bundle("git:HEAD:../outside", repo_dir=repo)
+    with pytest.raises(ValueError, match="does not resolve to a commit"):
+        load_bundle("git:nonexistent_ref_xyz:bundles/prod", repo_dir=repo)

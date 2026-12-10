@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 from agent_assist_migrator.bundle import save_bundle
 from agent_assist_migrator.cli import main
@@ -13,6 +13,7 @@ from agent_assist_migrator.crawler import export_bundle
 from agent_assist_migrator.importer import import_bundle
 from agent_assist_migrator.models import (
     ActionOp,
+    ConfigBundle,
     ConflictPolicy,
     MappingConfig,
     ResourceType,
@@ -284,7 +285,7 @@ def test_nested_workflow_topological_export_import_and_publish(
                 "id": "call_child",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "companionAgentWorkflow": child_name
+                    "workflow": child_name
                 },
                 "transitions": [{
                     "targetStepId": "done"
@@ -315,8 +316,8 @@ def test_nested_workflow_topological_export_import_and_publish(
     assert id_map.resources[parent_name] == expected_parent
     assert fake_store.published_workflows == [expected_child, expected_parent]
     parent_dst = fake_store.resources[expected_parent]
-    assert (parent_dst["steps"][0]["nestedWorkflow"]["companionAgentWorkflow"]
-            == expected_child)
+    assert (parent_dst["steps"][0]["nestedWorkflow"]["workflow"] ==
+            expected_child)
 
 
 def test_standalone_selectors_and_create_new_collision(
@@ -598,7 +599,7 @@ def test_unpublished_skipped_child_and_cli_rollback(
                 "id": "c",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "companionAgentWorkflow": child_name
+                    "workflow": child_name
                 },
                 "transitions": [{
                     "targetStepId": "end"
@@ -787,3 +788,71 @@ def test_tool_patch_excludes_action_confirmation_and_kb_ignores_search_info(
     assert not any(e["type"] == "document" and e["operation"] == "UPDATE"
                    for e in id_map.applied)
     assert doc_key in fake_store.resources
+
+
+def test_unpublished_workflow_draft_warning_and_etag_preserved_on_patch(
+    fake_store: FakeCloudStore,
+) -> None:
+    fake_store.workflows_allowlisted_projects.add("prod-proj")
+    dst = _make_client(fake_store, "prod-proj")
+
+    wf_name = "projects/prod-proj/locations/us/companionAgentWorkflows/wf-1"
+    live_wf = {
+        "name": wf_name,
+        "displayName": "Billing Flow",
+        "description": "Live version",
+        "etag": "etag-live-123",
+        "rootStepId": "end",
+        "steps": [{
+            "id": "end",
+            "type": "END_WORKFLOW"
+        }],
+    }
+    draft_wf = dict(live_wf, description="Unpublished console draft")
+    fake_store.resources[wf_name] = live_wf
+
+    orig_get = dst.get_workflow
+
+    def _mock_get_workflow(name_or_id: str,
+                           version_type: str | None = None,
+                           expand_nested_workflows: bool = False) -> dict:
+        del expand_nested_workflows
+        if version_type == "DRAFT":
+            return dict(draft_wf)
+        if version_type == "LIVE":
+            return dict(live_wf)
+        return orig_get(name_or_id)
+
+    dst.get_workflow = _mock_get_workflow  # type: ignore[method-assign]
+
+    bundle = ConfigBundle(
+        workflows=[{
+            "name": wf_name,
+            "displayName": "Billing Flow",
+            "description": "New desired description",
+            "rootStepId": "end",
+            "steps": [{
+                "id": "end",
+                "type": "END_WORKFLOW"
+            }],
+        }])
+    bundle.manifest.source_project = "prod-proj"
+    bundle.manifest.source_location = "us"
+
+    plan = build_migration_plan(bundle, dst)
+    assert any(w.code == "UNPUBLISHED_WORKFLOW_DRAFT" for w in plan.warnings)
+
+    captured: dict[str, Any] = {}
+    orig_patch = dst.patch_workflow
+
+    def _spy_patch(name_or_id: str,
+                   payload: dict[str, Any],
+                   update_mask: list[str] | None = None) -> dict[str, Any]:
+        captured["payload"] = dict(payload)
+        captured["update_mask"] = list(update_mask or [])
+        return orig_patch(name_or_id, payload, update_mask=update_mask)
+
+    dst.patch_workflow = _spy_patch  # type: ignore[method-assign]
+    import_bundle(bundle, dst)
+    assert captured["payload"].get("etag") == "etag-live-123"
+    assert "etag" not in captured["update_mask"]

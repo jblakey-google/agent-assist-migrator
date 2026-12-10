@@ -5,15 +5,18 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 from typing import Any, Callable, Optional
 
+from agent_assist_migrator.ai_coach_migrator import migrate_ai_coach_bundle
 from agent_assist_migrator.auth import AuthError
 from agent_assist_migrator.bpmn_converter import (
     convert_bpmn_batch,
     generate_tool_map_template,
+    verify_bpmn_conversion,
 )
 from agent_assist_migrator.bundle import (
     generate_mapping_template,
@@ -39,7 +42,10 @@ from agent_assist_migrator.models import (
     ResourceType,
 )
 from agent_assist_migrator.planner import build_migration_plan
-from agent_assist_migrator.rewriter import get_display_name
+from agent_assist_migrator.rewriter import (
+    extract_nested_workflow_refs,
+    get_display_name,
+)
 from agent_assist_migrator.workflow_validator import (
     validate_workflow_batch,
     WorkflowValidationReport,
@@ -418,8 +424,30 @@ def _execute_plan_and_import(
     return 0
 
 
+def _check_readonly_target(
+    project_id: str,
+    *resource_names: str,
+) -> None:
+    """Blocks mutating writes to projects/resources in ``AA_MIGRATE_READONLY``."""
+    raw = os.environ.get("AA_MIGRATE_READONLY", "").strip()
+    if not raw:
+        return
+    protected = {item.strip() for item in raw.split(",") if item.strip()}
+    candidates = [project_id, *resource_names]
+    for cand in candidates:
+        if not cand:
+            continue
+        if cand in protected:
+            raise PermissionError(
+                f"Target {cand!r} is protected by AA_MIGRATE_READONLY; "
+                "refusing to mutate."
+            )
+
+
 def _cmd_import(args: argparse.Namespace, build_client: ClientBuilder) -> int:
     """Handles ``aa-migrate import``."""
+    if not args.dry_run:
+        _check_readonly_target(args.target_project)
     bundle = load_bundle(Path(args.bundle))
     target_location = args.target_location or bundle.manifest.source_location
     target_client = build_client(args.target_project, target_location,
@@ -451,6 +479,8 @@ def _cmd_import(args: argparse.Namespace, build_client: ClientBuilder) -> int:
 
 def _cmd_migrate(args: argparse.Namespace, build_client: ClientBuilder) -> int:
     """Handles ``aa-migrate migrate``."""
+    if not args.dry_run:
+        _check_readonly_target(args.target_project)
     src_client = build_client(
         args.source_project,
         args.source_location,
@@ -671,6 +701,7 @@ def _cmd_workflow_import_batch(
         _print_plan(plan, as_json=args.json)
         return 1 if plan.has_errors() else 0
 
+    _check_readonly_target(args.project, args.companion_agent or "")
     if not args.json:
         _print_plan(plan, as_json=False)
     if not args.yes and not _confirm_apply(plan):
@@ -688,6 +719,15 @@ def _cmd_workflow_import_batch(
     )
 
     if args.companion_agent:
+        # Nested child workflows do not need independent attachment to the
+        # CompanionAgent (avoids consuming the 20-workflow cap and prevents
+        # independent suggestion), unless --attach-nested-children is passed.
+        nested_child_targets: set[str] = set()
+        if not getattr(args, "attach_nested_children", False):
+            for wf_obj in bundle.workflows:
+                for child_ref in extract_nested_workflow_refs(wf_obj):
+                    mapped_child = id_map.resources.get(child_ref, child_ref)
+                    nested_child_targets.add(mapped_child)
         ca = target_client.get_companion_agent(args.companion_agent)
         specs = list(ca.get("companionAgentWorkflowSpecs") or [])
         existing_refs = {
@@ -698,7 +738,8 @@ def _cmd_workflow_import_batch(
         for entry in id_map.applied:
             tgt = entry.get("target", "")
             if (entry.get("type") == ResourceType.COMPANION_AGENT_WORKFLOW.value
-                    and tgt and tgt not in existing_refs):
+                    and tgt and tgt not in existing_refs and
+                    tgt not in nested_child_targets):
                 specs.append({
                     "workflow": tgt,
                     "proactiveEnabled": True,
@@ -731,6 +772,7 @@ def _cmd_rollback(args: argparse.Namespace, build_client: ClientBuilder) -> int:
     if not project:
         raise ValueError("Provide --target-project or use a state file with "
                          "target_project.")
+    _check_readonly_target(project)
     to_delete = [
         e["target"]
         for e in id_map.applied
@@ -789,9 +831,40 @@ def _cmd_rollback(args: argparse.Namespace, build_client: ClientBuilder) -> int:
     return 0
 
 
+def _cmd_migrate_ai_coach(args: argparse.Namespace) -> int:
+    """Handles ``aa-migrate migrate-ai-coach``."""
+    summary = migrate_ai_coach_bundle(
+        input_path=args.input,
+        output_dir=Path(args.out),
+        project_id=args.project,
+        location=args.location,
+        ces_app=args.ces_app,
+    )
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"Converted {summary['converted_agents']} AI Coach generator(s) "
+              f"-> {args.out} (warnings={summary['total_warnings']})")
+    return 0
+
+
 def _cmd_convert_bpmn(args: argparse.Namespace) -> int:
     """Handles ``aa-migrate convert-bpmn``."""
     input_paths = [Path(p) for p in args.inputs]
+    if args.verify:
+        result = verify_bpmn_conversion(input_paths, Path(args.verify))
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            status = "PASSED" if result["passed"] else "FAILED"
+            print(f"BPMN verification {status} ({result['workflow_count']} "
+                  f"workflow(s)) -> {args.verify}")
+            print(f"  errors={len(result['validation_errors'])}, "
+                  f"warnings={len(result['validation_warnings'])}, "
+                  f"unresolved={len(result['unresolved_sentinels'])}, "
+                  f"missing_urls={len(result['missing_urls'])}")
+        return 0 if result["passed"] else 1
+
     if args.init_tool_map:
         template = generate_tool_map_template(input_paths,
                                               Path(args.init_tool_map))
@@ -802,7 +875,8 @@ def _cmd_convert_bpmn(args: argparse.Namespace) -> int:
             return 0
 
     if not args.out:
-        raise ValueError("Provide --out <dir> or --init-tool-map <path>.")
+        raise ValueError(
+            "Provide --out <dir>, --init-tool-map <path>, or --verify <dir>.")
 
     summary = convert_bpmn_batch(
         input_paths=input_paths,
@@ -812,6 +886,8 @@ def _cmd_convert_bpmn(args: argparse.Namespace) -> int:
         lang=args.lang,
         tool_map_path=Path(args.tool_map) if args.tool_map else None,
         inline_subflows=args.inline_subflows,
+        max_inline_steps=args.max_inline_steps,
+        max_workflow_steps=args.max_workflow_steps,
     )
     if args.json:
         print(json.dumps(summary, indent=2))
@@ -822,12 +898,15 @@ def _cmd_convert_bpmn(args: argparse.Namespace) -> int:
         n_orphans = summary["total_orphans_pruned"]
         n_cycles = summary["total_cycles_broken"]
         n_inlined = summary["total_subflows_inlined"]
+        n_gaps = summary.get("total_gaps", 0)
+        n_blocking = summary.get("blocking_gaps", 0)
         n_err = len(summary["batch_errors"])
         n_warn = len(summary["batch_warnings"])
         print(
             f"Converted {n_conv} BPMN file(s) ({n_valid} valid) -> {args.out}")
         print(f"  steps={n_steps}, orphans_pruned={n_orphans}, "
-              f"cycles_broken={n_cycles}, subflows_inlined={n_inlined}")
+              f"cycles_broken={n_cycles}, subflows_inlined={n_inlined}, "
+              f"gaps={n_gaps} (blocking={n_blocking})")
         if n_err or n_warn:
             print(f"  batch errors={n_err}, warnings={n_warn}")
     return 1 if summary["valid_count"] < summary["converted_count"] else 0
@@ -1138,6 +1217,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional target CompanionAgent ID/name to attach workflows to",
     )
+    p_wf_imp.add_argument(
+        "--attach-nested-children",
+        action="store_true",
+        help="Also attach child workflows referenced via NESTED_WORKFLOW",
+    )
     p_wf_imp.add_argument("--strict-refs", action="store_true")
     p_wf_imp.add_argument("--allow-unresolved-refs", action="store_true")
     p_wf_imp.add_argument("--dry-run", action="store_true")
@@ -1170,7 +1254,43 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Unfurl linked subflows inline into parent workflow steps",
     )
+    p_bpmn.add_argument(
+        "--max-inline-steps",
+        type=int,
+        default=20,
+        help="Max steps in a single sub-process to inline (0 = unlimited)",
+    )
+    p_bpmn.add_argument(
+        "--max-workflow-steps",
+        type=int,
+        default=80,
+        help="Max total steps per workflow before flagging a blocking gap",
+    )
+    p_bpmn.add_argument(
+        "--verify",
+        default=None,
+        help="Verify converted workflow JSONs in <dir> against source XMLs",
+    )
     p_bpmn.add_argument("--json", action="store_true")
+
+    # migrate-ai-coach
+    p_coach = sub.add_parser(
+        "migrate-ai-coach",
+        help="Convert legacy AI Coach Generator bundle/JSON to CompanionAgent",
+    )
+    p_coach.add_argument(
+        "input",
+        help="Exported bundle dir/JSON, git:<ref>[:path], or Generator JSON",
+    )
+    p_coach.add_argument("--out", required=True, help="Output directory")
+    p_coach.add_argument("--project", default="PROJECT_ID")
+    p_coach.add_argument("--location", default="global")
+    p_coach.add_argument(
+        "--ces-app",
+        default=None,
+        help="Target CES app path (projects/{p}/locations/{us|eu}/apps/{app})",
+    )
+    p_coach.add_argument("--json", action="store_true")
 
     return parser
 
@@ -1206,9 +1326,12 @@ def main(
                 return _cmd_workflow_import_batch(args, client_builder)
         if args.command == "convert-bpmn":
             return _cmd_convert_bpmn(args)
+        if args.command == "migrate-ai-coach":
+            return _cmd_migrate_ai_coach(args)
         parser.error(f"Unknown command: {args.command}")
         return 2
-    except (AuthError, ApiError, FileNotFoundError, ValueError) as err:
+    except (AuthError, ApiError, FileNotFoundError, PermissionError,
+            ValueError) as err:
         print(f"Error: {err}", file=sys.stderr)
         return 1
 

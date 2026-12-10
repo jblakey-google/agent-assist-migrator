@@ -85,30 +85,34 @@ def _patch_resource(
     rtype: ResourceType,
     target_name: str,
     payload: dict[str, Any],
+    etag: Optional[str] = None,
 ) -> dict[str, Any]:
     """Dispatches resource PATCH with an explicit Google FieldMask."""
-    mask = compute_update_mask(payload)
+    mask = [m for m in compute_update_mask(payload) if m != "etag"]
+    patch_body = dict(payload)
+    if etag:
+        patch_body["etag"] = etag
     if rtype == ResourceType.KNOWLEDGE_BASE:
         return client.patch_knowledge_base(target_name,
-                                           payload,
+                                           patch_body,
                                            update_mask=mask)
     if rtype == ResourceType.TOOL:
         # Dialogflow rejects actionConfirmationRequirement in Tool updateMask.
         tool_mask = [m for m in mask if m != "actionConfirmationRequirement"]
-        return client.patch_tool(target_name, payload, update_mask=tool_mask)
+        return client.patch_tool(target_name, patch_body, update_mask=tool_mask)
     if rtype == ResourceType.COMPANION_AGENT_WORKFLOW:
-        return client.patch_workflow(target_name, payload, update_mask=mask)
+        return client.patch_workflow(target_name, patch_body, update_mask=mask)
     if rtype == ResourceType.GENERATOR:
-        return client.patch_generator(target_name, payload, update_mask=mask)
+        return client.patch_generator(target_name, patch_body, update_mask=mask)
     if rtype == ResourceType.COMPANION_AGENT:
         return client.patch_companion_agent(target_name,
-                                            payload,
+                                            patch_body,
                                             update_mask=mask)
     if rtype == ResourceType.CONVERSATION_PROFILE:
         # Dialogflow rejects timeZone in ConversationProfile updateMask.
         profile_mask = [m for m in mask if m != "timeZone"]
         return client.patch_conversation_profile(target_name,
-                                                 payload,
+                                                 patch_body,
                                                  update_mask=profile_mask)
     raise ValueError(f"PATCH not supported for resource type: {rtype}")
 
@@ -572,8 +576,17 @@ def import_bundle(
                     try:
                         prev_snapshot = strip_read_only_fields(
                             existing_for_diff)
-                        updated = _patch_resource(target_client, rtype,
-                                                  target_name, payload)
+                        wf_etag = (existing_for_diff.get("etag")
+                                   if rtype ==
+                                   ResourceType.COMPANION_AGENT_WORKFLOW else
+                                   None)
+                        updated = _patch_resource(
+                            target_client,
+                            rtype,
+                            target_name,
+                            payload,
+                            etag=wf_etag,
+                        )
                         target_name = updated.get("name", target_name)
                         if src_name and target_name:
                             id_map.resources[src_name] = target_name
