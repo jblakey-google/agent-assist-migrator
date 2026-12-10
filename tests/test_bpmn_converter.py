@@ -279,9 +279,8 @@ def test_compound_and_mixed_conditions_validate_cleanly(tmp_path: Path) -> None:
     wf, stats = convert_bpmn_file(xml_path, project_id="demo-proj")
     report = validate_workflow(wf)
     assert not report.errors
-    assert [w.code for w in report.warnings] == [
-        "UNDECLARED_TRANSITION_VARIABLE"
-    ]
+    assert [w.code for w in report.warnings
+           ] == ["UNDECLARED_TRANSITION_VARIABLE"]
     assert stats["undeclared_transition_variables"]
     ask_step = next(s for s in wf["steps"] if s["id"] == "task_ask")
     to_no = next(
@@ -320,20 +319,16 @@ def test_repo_bpmn_examples_convert_and_validate_cleanly(
     assert any(s["type"] == "SYSTEM_ACTION" for s in en_billing["steps"])
 
     # Cyclic example converts to a valid DAG and logs cycle_edge_removed gap
-    report = json.loads(
-        (out_dir / "conversion_report.json").read_text("utf-8"))
-    retry_stats = next(
-        s for s in report["files"]
-        if s["workflow_id"] == "identity_verification_retry_en")
+    report = json.loads((out_dir / "conversion_report.json").read_text("utf-8"))
+    retry_stats = next(s for s in report["files"]
+                       if s["workflow_id"] == "identity_verification_retry_en")
     assert retry_stats["cycles_broken"] == 1
     assert retry_stats["blocking_gaps"] >= 1
-    assert any(
-        g["category"] == "cycle_edge_removed" and
-        g["severity"] == "error" and
-        g["step_id"] == "task_retry_choice"
-        for g in retry_stats["gaps"]
-    )
-    assert main(["convert-bpmn", str(examples_dir), "--verify",
+    assert any(g["category"] == "cycle_edge_removed" and
+               g["severity"] == "error" and g["step_id"] == "task_retry_choice"
+               for g in retry_stats["gaps"])
+    assert main(["convert-bpmn",
+                 str(examples_dir), "--verify",
                  str(out_dir)]) == 0
 
 
@@ -423,7 +418,8 @@ def test_convert_bpmn_best_practices_rules_1_to_5(tmp_path: Path) -> None:
     )
     tool_map = {
         "Balance Lookup": {
-            "ces_tool": "projects/p/locations/us/apps/a/tools/get_balance",
+            "ces_tool":
+                "projects/p/locations/us/apps/a/tools/get_balance",
             "output_variables": [{
                 "name": "balanceOk",
                 "type": "booleanType",
@@ -456,8 +452,8 @@ def test_convert_bpmn_best_practices_rules_1_to_5(tmp_path: Path) -> None:
     assert api_conds["task_xfer"] == "balanceOk = false"
 
     # 4. Branching SYSTEM_ACTION gets an unconditional fallback transition to end
-    assert any("condition" not in t and t["targetStepId"] == "end"
-               for t in api_trs)
+    assert any(
+        "condition" not in t and t["targetStepId"] == "end" for t in api_trs)
 
     # 3. multichoice maps to INFORMATION_COLLECTION with Allowed values in description
     assert by_id["task_reason"]["type"] == "INFORMATION_COLLECTION"
@@ -468,11 +464,12 @@ def test_convert_bpmn_best_practices_rules_1_to_5(tmp_path: Path) -> None:
     # 5. Undeclared transition variable (seasonBegun) is surfaced in stats & validator
     assert any("seasonBegun" in msg
                for msg in stats["undeclared_transition_variables"])
-    assert not any("balanceOk" in msg
-                   for msg in stats["undeclared_transition_variables"])
+    assert not any(
+        "balanceOk" in msg for msg in stats["undeclared_transition_variables"])
 
 
-def test_clean_html_text_preserves_markdown_links_and_skips_javascript() -> None:
+def test_clean_html_text_preserves_markdown_links_and_skips_javascript(
+) -> None:
     html = (
         '<p>Open <a href="https://help.example.com/reset">Reset Guide</a> '
         'or <a href="javascript:void(0)">ignored</a> and '
@@ -486,8 +483,7 @@ def test_clean_html_text_preserves_markdown_links_and_skips_javascript() -> None
 
 
 def test_convert_bpmn_audit_fixes_chained_gateways_setvar_continue_and_gaps(
-    tmp_path: Path,
-) -> None:
+    tmp_path: Path,) -> None:
     xml_path = tmp_path / "audit_flow.xml"
     xml_path.write_text(
         f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -558,8 +554,7 @@ def test_convert_bpmn_audit_fixes_chained_gateways_setvar_continue_and_gaps(
         t["targetStepId"]: t.get("condition", {}).get("variableCondition")
         for t in by_id["t_ask"]["transitions"]
     }
-    assert ask_trs["t_contact"] == (
-        "t_ask_choice = 'no' AND segment = 'Sales'")
+    assert ask_trs["t_contact"] == ("t_ask_choice = 'no' AND segment = 'Sales'")
     assert "t_impossible" not in by_id
 
     # toolsetTool emits operationId (not toolId)
@@ -584,14 +579,11 @@ def test_convert_bpmn_audit_fixes_chained_gateways_setvar_continue_and_gaps(
     unmapped_trs = by_id["t_unmapped_branch"]["transitions"]
     assert any(
         t.get("condition", {}).get("naturalLanguageCondition", "").startswith(
-            "[UNRESOLVED]")
-        for t in unmapped_trs
-    )
+            "[UNRESOLVED]") for t in unmapped_trs)
 
 
 def test_convert_bpmn_subflow_budgets_dedup_and_recursive_xml(
-    tmp_path: Path,
-) -> None:
+    tmp_path: Path,) -> None:
     sub_uuid = "1.shared-sub-0001"
     sub_dir = tmp_path / "nested"
     sub_dir.mkdir()
@@ -658,15 +650,12 @@ def test_convert_bpmn_subflow_budgets_dedup_and_recursive_xml(
     parent_dedup = next(
         s for s in summary_dedup["files"] if s["workflow_id"] == "parent_flow")
     assert parent_dedup["subflows_inlined"] == 1
-    assert any(
-        g["category"] == "shared_subflow_not_duplicated"
-        for g in parent_dedup["gaps"]
-    )
+    assert any(g["category"] == "shared_subflow_not_duplicated"
+               for g in parent_dedup["gaps"])
 
 
 def test_convert_bpmn_verify_and_agent_context_condition(
-    tmp_path: Path,
-) -> None:
+    tmp_path: Path,) -> None:
     xml_path = tmp_path / "verify_flow.xml"
     xml_path.write_text(
         """<?xml version="1.0" encoding="UTF-8"?>

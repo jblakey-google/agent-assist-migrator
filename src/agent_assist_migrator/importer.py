@@ -576,9 +576,8 @@ def import_bundle(
                     try:
                         prev_snapshot = strip_read_only_fields(
                             existing_for_diff)
-                        wf_etag = (existing_for_diff.get("etag")
-                                   if rtype ==
-                                   ResourceType.COMPANION_AGENT_WORKFLOW else
+                        wf_etag = (existing_for_diff.get("etag") if rtype
+                                   == ResourceType.COMPANION_AGENT_WORKFLOW else
                                    None)
                         updated = _patch_resource(
                             target_client,

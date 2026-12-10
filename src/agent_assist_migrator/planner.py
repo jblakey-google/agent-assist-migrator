@@ -754,8 +754,7 @@ def build_migration_plan(
                                             f"Target workflow '{display}' has "
                                             "unpublished DRAFT edits differing "
                                             "from LIVE; updating will "
-                                            "overwrite the draft."
-                                        ),
+                                            "overwrite the draft."),
                                     ))
                     except ApiError:
                         pass

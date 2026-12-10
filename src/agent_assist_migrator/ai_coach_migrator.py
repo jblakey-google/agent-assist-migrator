@@ -39,7 +39,8 @@ def _convert_legacy_tool_to_ces(
     tool_key = str(tool_obj.get("toolKey") or _sanitize_slug(display)).strip()
     description = str(tool_obj.get("description") or display).strip()
     slug = _sanitize_slug(tool_key or display, fallback="tool")
-    ces_name = f"{ces_app.rstrip('/')}/tools/{slug}"
+    ces_base = ces_app.rstrip("/")
+    ces_name = f"{ces_base}/tools/{slug}"
 
     if isinstance(tool_obj.get("functionSpec"), dict):
         fspec = tool_obj["functionSpec"]
@@ -68,10 +69,12 @@ def _convert_legacy_tool_to_ces(
                 "name": ces_name,
                 "displayName": display,
                 "openApiTool": {
-                    "name": tool_key or slug,
-                    "description": description,
-                    "openApiSchema": tool_obj["openApiSpec"].get(
-                        "textSchema", ""),
+                    "name":
+                        tool_key or slug,
+                    "description":
+                        description,
+                    "openApiSchema":
+                        tool_obj["openApiSpec"].get("textSchema", ""),
                 },
             },
             "openApiTool",
@@ -135,12 +138,12 @@ def convert_ai_coach_generator(
             "Generator does not contain an 'agentCoachingContext' object.")
 
     display_name = str(
-        generator.get("displayName") or generator.get("name", "").split("/")[-1]
-        or "Migrated Companion Agent").strip()[:63]
+        generator.get("displayName") or
+        generator.get("name", "").split("/")[-1] or
+        "Migrated Companion Agent").strip()[:63]
     agent_id = _sanitize_slug(display_name, fallback="migrated_agent")
-    target_ces_app = (
-        ces_app or
-        f"projects/{project_id}/locations/us/apps/{agent_id}_app")
+    target_ces_app = (ces_app or
+                      f"projects/{project_id}/locations/us/apps/{agent_id}_app")
 
     warnings: list[dict[str, str]] = []
     ces_tools: list[dict[str, Any]] = []
@@ -171,11 +174,12 @@ def convert_ai_coach_generator(
         has_any_reactive = any(ok for _, _, ok in tool_by_key.values())
         if not has_any_reactive:
             warnings.append({
-                "code": "UNSUPPORTED_TRIGGER_EVENT",
-                "message": (
-                    "Generator uses MANUAL_CALL triggerEvent but has no "
-                    "reactive-capable tools (openApiTool/dataStoreTool); "
-                    "defaulted skillTriggeringEvent to CUSTOMER_MESSAGE."),
+                "code":
+                    "UNSUPPORTED_TRIGGER_EVENT",
+                "message":
+                    ("Generator uses MANUAL_CALL triggerEvent but has no "
+                     "reactive-capable tools (openApiTool/dataStoreTool); "
+                     "defaulted skillTriggeringEvent to CUSTOMER_MESSAGE."),
             })
         else:
             for ces_tool, _, ok in tool_by_key.values():
@@ -185,17 +189,19 @@ def convert_ai_coach_generator(
         skill_trigger = "CUSTOMER_MESSAGE"
         if raw_gen_trigger and raw_gen_trigger != "TRIGGER_EVENT_UNSPECIFIED":
             warnings.append({
-                "code": "UNSUPPORTED_TRIGGER_EVENT",
-                "message": (
-                    f"Generator triggerEvent {raw_gen_trigger!r} is not "
-                    "directly supported; defaulted to CUSTOMER_MESSAGE."),
+                "code":
+                    "UNSUPPORTED_TRIGGER_EVENT",
+                "message":
+                    (f"Generator triggerEvent {raw_gen_trigger!r} is not "
+                     "directly supported; defaulted to CUSTOMER_MESSAGE."),
             })
 
     guidance_instructions: list[dict[str, Any]] = []
     for idx, instr in enumerate(ctx.get("instructions") or []):
         if not isinstance(instr, dict):
             continue
-        title = str(instr.get("displayName") or f"Instruction {idx + 1}").strip()
+        title = str(instr.get("displayName") or
+                    f"Instruction {idx + 1}").strip()
         cond = str(instr.get("condition") or "").strip()
         agent_action = str(instr.get("agentAction") or "").strip()
         system_action = str(instr.get("systemAction") or "").strip()
@@ -227,33 +233,37 @@ def convert_ai_coach_generator(
                         matched_reactive = True
                     else:
                         warnings.append({
-                            "code": "PROACTIVE_ONLY_TOOL_IN_MANUAL_CALL",
-                            "message": (
-                                f"Instruction {title!r} references {kind} "
-                                f"tool {key!r} under MANUAL_CALL; "
-                                "clientFunction does not support "
-                                "reactiveEnabled."),
+                            "code":
+                                "PROACTIVE_ONLY_TOOL_IN_MANUAL_CALL",
+                            "message":
+                                (f"Instruction {title!r} references {kind} "
+                                 f"tool {key!r} under MANUAL_CALL; "
+                                 "clientFunction does not support "
+                                 "reactiveEnabled."),
                         })
             if not matched_reactive:
                 warnings.append({
-                    "code": "UNSUPPORTED_TRIGGER_EVENT",
-                    "message": (
-                        f"Instruction {title!r} uses MANUAL_CALL without a "
-                        "reactive-capable tool."),
+                    "code":
+                        "UNSUPPORTED_TRIGGER_EVENT",
+                    "message":
+                        (f"Instruction {title!r} uses MANUAL_CALL without a "
+                         "reactive-capable tool."),
                 })
         elif raw_trig == "TOOL_CALL_COMPLETION":
             warnings.append({
-                "code": "UNSUPPORTED_TRIGGER_EVENT",
-                "message": (
-                    f"Instruction {title!r} uses TOOL_CALL_COMPLETION which "
-                    "is not supported on guidanceInstructions."),
+                "code":
+                    "UNSUPPORTED_TRIGGER_EVENT",
+                "message":
+                    (f"Instruction {title!r} uses TOOL_CALL_COMPLETION which "
+                     "is not supported on guidanceInstructions."),
             })
             warnings.append({
-                "code": "WORKFLOW_CANDIDATE",
-                "message": (
-                    f"Instruction {title!r} chains off TOOL_CALL_COMPLETION; "
-                    "consider converting this sequence into a "
-                    "CompanionAgentWorkflow."),
+                "code":
+                    "WORKFLOW_CANDIDATE",
+                "message":
+                    (f"Instruction {title!r} chains off TOOL_CALL_COMPLETION; "
+                     "consider converting this sequence into a "
+                     "CompanionAgentWorkflow."),
             })
         else:
             for key in referenced_keys:
@@ -284,8 +294,10 @@ def convert_ai_coach_generator(
     companion_agent: dict[str, Any] = {
         "name": (f"projects/{project_id}/locations/{location}/"
                  f"companionAgents/{agent_id}"),
-        "displayName": display_name,
-        "description": str(generator.get("description") or display_name),
+        "displayName":
+            display_name,
+        "description":
+            str(generator.get("description") or display_name),
         "skillConfigs": [{
             "skillTriggeringEvent": skill_trigger,
             "guidanceSkillConfig": {
@@ -356,8 +368,7 @@ def migrate_ai_coach_bundle(
 
     if not generators:
         raise ValueError(
-            f"No AI Coach generators with agentCoachingContext found in {raw!r}."
-        )
+            f"No AI Coach generators with agentCoachingContext in {raw!r}.")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     agents_dir = output_dir / "companion_agents"
@@ -375,12 +386,14 @@ def migrate_ai_coach_bundle(
             ces_app=ces_app,
         )
         ca_slug = ca["name"].split("/")[-1]
-        (agents_dir / f"{ca_slug}.json").write_text(
-            json.dumps(ca, indent=2) + "\n", encoding="utf-8")
+        (agents_dir / f"{ca_slug}.json").write_text(json.dumps(ca, indent=2) +
+                                                    "\n",
+                                                    encoding="utf-8")
         for ct in ces_tools:
             t_slug = ct["name"].split("/")[-1]
-            (tools_dir / f"{t_slug}.json").write_text(
-                json.dumps(ct, indent=2) + "\n", encoding="utf-8")
+            (tools_dir / f"{t_slug}.json").write_text(json.dumps(ct, indent=2) +
+                                                      "\n",
+                                                      encoding="utf-8")
         reports.append(rep)
 
     summary = {

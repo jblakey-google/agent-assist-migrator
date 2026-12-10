@@ -828,11 +828,11 @@ def validate_workflow(
             )
 
         if stype == "NESTED_WORKFLOW":
-            canonical_wf = (_pick(nested, "workflow")
-                            if isinstance(nested, dict) else None)
+            canonical_wf = (_pick(nested, "workflow") if isinstance(
+                nested, dict) else None)
             legacy_wf = (_pick(nested, "companionAgentWorkflow",
-                               "companion_agent_workflow")
-                         if isinstance(nested, dict) else None)
+                               "companion_agent_workflow") if isinstance(
+                                   nested, dict) else None)
             if legacy_wf and not canonical_wf:
                 _add(
                     issues,
@@ -1167,8 +1167,8 @@ def validate_companion_agent(
             )
 
     overarching = str(
-        _pick(companion_agent, "overarchingGuidance",
-              "overarching_guidance") or "").strip()
+        _pick(companion_agent, "overarchingGuidance", "overarching_guidance") or
+        "").strip()
     if not overarching or not _SUPPRESSION_HINT_RE.search(overarching):
         _add(
             issues,

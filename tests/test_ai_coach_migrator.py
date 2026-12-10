@@ -10,8 +10,7 @@ from agent_assist_migrator.cli import main
 
 
 def test_convert_ai_coach_generator_maps_instructions_tools_and_triggers(
-    tmp_path: Path,
-) -> None:
+    tmp_path: Path,) -> None:
     generator = {
         "name": "projects/src/locations/global/generators/ai-coach-billing",
         "displayName": "Billing AI Coach",
@@ -22,17 +21,24 @@ def test_convert_ai_coach_generator_maps_instructions_tools_and_triggers(
                 "Be concise. Do not trigger on greetings or goodbyes.",
             "instructions": [
                 {
-                    "displayName": "Lookup Invoice",
-                    "condition": "Customer asks about a bill",
-                    "agentAction": "Share the balance from {@TOOL: lookup_bill}",
-                    "triggeringEvent": "CUSTOMER_MESSAGE",
+                    "displayName":
+                        "Lookup Invoice",
+                    "condition":
+                        "Customer asks about a bill",
+                    "agentAction":
+                        "Share the balance from {@TOOL: lookup_bill}",
+                    "triggeringEvent":
+                        "CUSTOMER_MESSAGE",
                 },
                 {
-                    "displayName": "Manual Search",
-                    "condition": "Agent requests policy search",
+                    "displayName":
+                        "Manual Search",
+                    "condition":
+                        "Agent requests policy search",
                     "agentAction":
                         "Run {@TOOL: policy_ds} and {@TOOL: client_fn}",
-                    "triggeringEvent": "MANUAL_CALL",
+                    "triggeringEvent":
+                        "MANUAL_CALL",
                 },
                 {
                     "displayName": "Post Tool Followup",

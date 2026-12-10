@@ -446,8 +446,7 @@ def test_live_synthetic_roundtrip_and_teardown(tmp_path: Path) -> None:
                 fetched_parent = dst_client.get_workflow(dst_wf)
                 nested_step = next(s for s in fetched_parent.get("steps", [])
                                    if s.get("type") == "NESTED_WORKFLOW")
-                assert (nested_step["nestedWorkflow"]["workflow"] ==
-                        dst_child)
+                assert (nested_step["nestedWorkflow"]["workflow"] == dst_child)
             fetched_ca = dst_client.get_companion_agent(dst_ca)
             assert (fetched_ca["companionAgentWorkflowSpecs"][0]["workflow"] ==
                     dst_wf)
@@ -799,14 +798,16 @@ def test_live_bpmn_nested_workflows_roundtrip(tmp_path: Path) -> None:
         # 1. Create a synthetic CompanionAgent to verify top-level attachment.
         ca_res = dst_client.create_companion_agent(
             {
-                "displayName": f"{run_id}-ca",
-                "description": "Synthetic nested-workflow BPMN test agent.",
+                "displayName":
+                    f"{run_id}-ca",
+                "description":
+                    "Synthetic nested-workflow BPMN test agent.",
                 "skillConfigs": [{
                     "skillTriggeringEvent": "END_OF_UTTERANCE",
                     "guidanceSkillConfig": {
-                        "overarchingGuidance": (
-                            "Assist the representative concisely. "
-                            "Do not trigger on greetings or goodbyes."),
+                        "overarchingGuidance":
+                            ("Assist the representative concisely. "
+                             "Do not trigger on greetings or goodbyes."),
                     },
                 }],
             },
@@ -983,11 +984,10 @@ def test_live_bpmn_nested_workflows_roundtrip(tmp_path: Path) -> None:
         created.append(("workflow", cloned_child))
         created.append(("workflow", cloned_parent))
 
-        live_cloned_parent = dst_client.get_workflow(
-            cloned_parent, version_type="LIVE")
-        cloned_nested = next(
-            s for s in live_cloned_parent.get("steps", [])
-            if s.get("type") == "NESTED_WORKFLOW")
+        live_cloned_parent = dst_client.get_workflow(cloned_parent,
+                                                     version_type="LIVE")
+        cloned_nested = next(s for s in live_cloned_parent.get("steps", [])
+                             if s.get("type") == "NESTED_WORKFLOW")
         assert cloned_nested["nestedWorkflow"]["workflow"] == cloned_child
 
         # 7. Verify delete protection: child cannot be deleted while parent

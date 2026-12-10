@@ -365,17 +365,23 @@ def test_validate_string_method_conditions_grouping_and_empty_tool_spec(
 
 def test_validate_best_practices_warnings_and_companion_agent() -> None:
     wf = {
-        "displayName": "BP Audit Workflow",
-        "rootStepId": "step_api",
+        "displayName":
+            "BP Audit Workflow",
+        "rootStepId":
+            "step_api",
         "steps": [
             {
-                "id": "step_api",
-                "type": "SYSTEM_ACTION",
+                "id":
+                    "step_api",
+                "type":
+                    "SYSTEM_ACTION",
                 "actions": [{
                     "systemAction": {
                         "cesToolSpec": {
-                            "cesTool": "projects/p/locations/us/apps/a/tools/t1",
-                            "proactiveEnabled": True,
+                            "cesTool":
+                                "projects/p/locations/us/apps/a/tools/t1",
+                            "proactiveEnabled":
+                                True,
                         },
                         "displayDetails": {
                             "content": "Lookup account."
@@ -438,16 +444,21 @@ def test_validate_best_practices_warnings_and_companion_agent() -> None:
     }.issubset(warn_codes)
 
     bad_ca = {
-        "displayName": "Migrated CA",
-        "overarchingGuidance": "You are an AI Co-Pilot.",
+        "displayName":
+            "Migrated CA",
+        "overarchingGuidance":
+            "You are an AI Co-Pilot.",
         "cesToolSpecs": [{
             "cesTool": "projects/p/locations/us/apps/a/tools/t1",
             "proactiveEnabled": True,
         }],
         "companionAgentWorkflowSpecs": [{
-            "workflow": "projects/p/locations/global/companionAgentWorkflows/wf1",
-            "proactiveEnabled": True,
-            "reactiveEnabled": True,
+            "workflow":
+                "projects/p/locations/global/companionAgentWorkflows/wf1",
+            "proactiveEnabled":
+                True,
+            "reactiveEnabled":
+                True,
         }],
         "guidanceInstructions": [{
             "displayName": "Dead Air Check",
@@ -463,7 +474,8 @@ def test_validate_best_practices_warnings_and_companion_agent() -> None:
     }
 
     clean_ca = {
-        "displayName": "Migrated CA",
+        "displayName":
+            "Migrated CA",
         "overarchingGuidance":
             "Keep replies concise. Do not trigger on greetings or goodbyes.",
         "cesToolSpecs": [{
@@ -472,12 +484,16 @@ def test_validate_best_practices_warnings_and_companion_agent() -> None:
             "reactiveEnabled": True,
         }],
         "companionAgentWorkflowSpecs": [{
-            "workflow": "projects/p/locations/global/companionAgentWorkflows/wf1",
-            "proactiveEnabled": True,
-            "reactiveEnabled": False,
+            "workflow":
+                "projects/p/locations/global/companionAgentWorkflows/wf1",
+            "proactiveEnabled":
+                True,
+            "reactiveEnabled":
+                False,
         }],
         "guidanceInstructions": [{
-            "displayName": "Dead Air Check",
+            "displayName":
+                "Dead Air Check",
             "condition":
                 "During prolonged silence (>=30s), never on greetings or goodbyes",
         }],
@@ -487,12 +503,16 @@ def test_validate_best_practices_warnings_and_companion_agent() -> None:
 
 def test_validate_hardened_graph_condition_toolset_and_agent_rules() -> None:
     bad_wf = {
-        "displayName": "Hardened Checks",
-        "rootStepId": "__END__",
+        "displayName":
+            "Hardened Checks",
+        "rootStepId":
+            "__END__",
         "steps": [
             {
-                "id": "__END__",
-                "type": "INFORMATION_COLLECTION",
+                "id":
+                    "__END__",
+                "type":
+                    "INFORMATION_COLLECTION",
                 "actions": [{
                     "humanAgentAction": {
                         "informationCollectionAction": {
@@ -565,8 +585,10 @@ def test_validate_hardened_graph_condition_toolset_and_agent_rules() -> None:
                 "actions": [{
                     "systemAction": {
                         "toolsetTool": {
-                            "toolset": "projects/p/locations/us/apps/a/toolsets/ts",
-                            "toolId": "old_invalid_field",
+                            "toolset":
+                                "projects/p/locations/us/apps/a/toolsets/ts",
+                            "toolId":
+                                "old_invalid_field",
                         },
                         "displayDetails": {
                             "content": "Run toolset"
@@ -596,19 +618,24 @@ def test_validate_hardened_graph_condition_toolset_and_agent_rules() -> None:
     }.issubset(err_codes)
 
     ca_over_cap = {
-        "displayName": "Over Cap Agent",
-        "overarchingGuidance": "Do not trigger on greetings or goodbyes.",
-        "companionAgentWorkflowSpecs": [
-            {
-                "workflow": f"projects/p/locations/global/companionAgentWorkflows/wf_{i}",
-                "proactiveEnabled": i != 0,
-                "reactiveEnabled": False,
-            }
-            for i in range(21)
-        ] + [{
-            "workflow": "projects/p/locations/global/companionAgentWorkflows/wf_1",
-            "proactiveEnabled": True,
-            "reactiveEnabled": False,
+        "displayName":
+            "Over Cap Agent",
+        "overarchingGuidance":
+            "Do not trigger on greetings or goodbyes.",
+        "companionAgentWorkflowSpecs": [{
+            "workflow":
+                f"projects/p/locations/global/companionAgentWorkflows/wf_{i}",
+            "proactiveEnabled":
+                i != 0,
+            "reactiveEnabled":
+                False,
+        } for i in range(21)] + [{
+            "workflow":
+                "projects/p/locations/global/companionAgentWorkflows/wf_1",
+            "proactiveEnabled":
+                True,
+            "reactiveEnabled":
+                False,
         }],
     }
     ca_report = validate_companion_agent(ca_over_cap)
@@ -633,9 +660,12 @@ def test_validate_nested_workflow_proto_and_child_constraints(
         }],
     }
     bad_parent = {
-        "name": "projects/p/locations/us/companionAgentWorkflows/wf-parent",
-        "displayName": "Bad Nested Parent",
-        "rootStepId": "s_legacy",
+        "name":
+            "projects/p/locations/us/companionAgentWorkflows/wf-parent",
+        "displayName":
+            "Bad Nested Parent",
+        "rootStepId":
+            "s_legacy",
         "steps": [
             {
                 "id": "s_legacy",

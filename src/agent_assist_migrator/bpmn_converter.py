@@ -430,7 +430,9 @@ def _parse_condition(
         if nl and nl.lower() not in ("end", "continue", "done"):
             return (
                 False,
-                {"variableCondition": _normalize_nl_condition(nl)},
+                {
+                    "variableCondition": _normalize_nl_condition(nl)
+                },
                 None,
             )
         return False, None, None
@@ -459,7 +461,9 @@ def _parse_condition(
     if nl_from_edge:
         return (
             False,
-            {"variableCondition": _normalize_nl_condition(nl_from_edge)},
+            {
+                "variableCondition": _normalize_nl_condition(nl_from_edge)
+            },
             (
                 "complex_condition",
                 "warning",
@@ -471,7 +475,9 @@ def _parse_condition(
         tokens = " / ".join(matches)
         return (
             False,
-            {"variableCondition": f"Matches {tokens}"},
+            {
+                "variableCondition": f"Matches {tokens}"
+            },
             (
                 "complex_condition",
                 "warning",
@@ -481,7 +487,9 @@ def _parse_condition(
         )
     return (
         False,
-        {"naturalLanguageCondition": f"[UNRESOLVED] {decoded[:120]}"},
+        {
+            "naturalLanguageCondition": f"[UNRESOLVED] {decoded[:120]}"
+        },
         (
             "complex_condition",
             "error",
@@ -721,9 +729,7 @@ def convert_bpmn_file(
             tgt = edge["target"]
             ttag = node_tags.get(tgt, "")
             if ttag in _UNSUPPORTED_GATEWAY_TAGS:
-                branch_targets = [
-                    e["target"] for e in out_flows.get(tgt, [])
-                ]
+                branch_targets = [e["target"] for e in out_flows.get(tgt, [])]
                 _record_gap(
                     sanitize_id(tgt, "gateway"),
                     "unsupported_gateway",
@@ -947,9 +953,12 @@ def convert_bpmn_file(
                 if _INTRANET_URL_RE.search(combined_text):
                     stats["manual_actions"] += 1
                     steps_map[sid] = {
-                        "id": sid,
-                        "type": "MANUAL_ACTION",
-                        "title": t_name[:80],
+                        "id":
+                            sid,
+                        "type":
+                            "MANUAL_ACTION",
+                        "title":
+                            t_name[:80],
                         "actions": [{
                             "humanAgentAction": {
                                 "manualExternalSystemAction": {
@@ -963,9 +972,12 @@ def convert_bpmn_file(
                     }
                 else:
                     steps_map[sid] = {
-                        "id": sid,
-                        "type": "INFORMATIONAL_MESSAGE",
-                        "title": t_name[:80],
+                        "id":
+                            sid,
+                        "type":
+                            "INFORMATIONAL_MESSAGE",
+                        "title":
+                            t_name[:80],
                         "actions": [{
                             "humanAgentAction": {
                                 "informationalResponseAction": {
@@ -997,9 +1009,8 @@ def convert_bpmn_file(
                 if options:
                     opt_desc = "; ".join(
                         f"{oid}: {lbl}" for oid, lbl in options)
-                    var_desc = (
-                        f"{t_name}. Allowed values: {allowed_str} "
-                        f"({opt_desc}).")
+                    var_desc = (f"{t_name}. Allowed values: {allowed_str} "
+                                f"({opt_desc}).")
                 else:
                     var_desc = f"{t_name}. Allowed values: {allowed_str}."
                 var_def: dict[str, Any] = {
@@ -1011,10 +1022,9 @@ def convert_bpmn_file(
                 }
             else:
                 vkey = "booleanType" if t_type == "yesno" else "stringType"
-                var_desc = (
-                    f"{t_name} (Allowed values: true, false)."
-                    if vkey == "booleanType" else
-                    f"{t_name} (e.g., customer-provided response).")
+                var_desc = (f"{t_name} (Allowed values: true, false)."
+                            if vkey == "booleanType" else
+                            f"{t_name} (e.g., customer-provided response).")
                 var_def = {
                     "name": var_name,
                     "description": var_desc,
@@ -1083,12 +1093,13 @@ def convert_bpmn_file(
 
         stats["manual_actions"] += 1
         if t_type in ("function", "auto", ""):
+            task_kind = t_type or "function"
             if len(step_edges) > 1:
                 _record_gap(
                     sid,
                     "branching_unmapped_function",
                     "warning",
-                    f"Unmapped {t_type or 'function'} task {t_name!r} has "
+                    f"Unmapped {task_kind} task {t_name!r} has "
                     f"{len(step_edges)} outgoing edges; convert to "
                     "INFORMATION_COLLECTION or map to a SYSTEM_ACTION "
                     "(ManualAction.variables is ignored at runtime).",
@@ -1098,7 +1109,7 @@ def convert_bpmn_file(
                     sid,
                     "unmapped_tool",
                     "info",
-                    f"Unmapped {t_type or 'function'} task {t_name!r} "
+                    f"Unmapped {task_kind} task {t_name!r} "
                     "emitted as MANUAL_ACTION.",
                 )
         toolkit_note = f" [{toolkit}]" if toolkit else ""
@@ -1149,12 +1160,13 @@ def convert_bpmn_file(
                 norm_tgt = "end"
             if norm_tgt == sid:
                 stats["cycles_broken"] += 1
+                edge_cond = edge["condition"] or edge["name"]
                 _record_gap(
                     sid,
                     "cycle_edge_removed",
                     "error",
                     f"Removed self-loop edge {sid!r} -> {sid!r} "
-                    f"(condition={edge['condition'] or edge['name']!r}).",
+                    f"(condition={edge_cond!r}).",
                 )
                 continue
             is_def, cond, cond_gap = _parse_condition(edge["condition"],
@@ -1324,10 +1336,9 @@ def convert_bpmn_file(
                         "humanAgentAction": {
                             "manualExternalSystemAction": {
                                 "displayDetails": {
-                                    "content": (
-                                        f"Follow shared sub-process: "
-                                        f"{sub_meta.display_name} "
-                                        f"({sub_meta.process_id})."),
+                                    "content": (f"Follow shared sub-process: "
+                                                f"{sub_meta.display_name} "
+                                                f"({sub_meta.process_id})."),
                                     "enableMarkdown": True,
                                 }
                             }
@@ -1370,11 +1381,11 @@ def convert_bpmn_file(
                         "humanAgentAction": {
                             "manualExternalSystemAction": {
                                 "displayDetails": {
-                                    "content": (
-                                        f"Execute sub-process: "
-                                        f"{sub_meta.display_name} "
-                                        f"({len(child_steps)} steps, over "
-                                        "inline budget)."),
+                                    "content":
+                                        (f"Execute sub-process: "
+                                         f"{sub_meta.display_name} "
+                                         f"({len(child_steps)} steps, over "
+                                         "inline budget)."),
                                     "enableMarkdown": True,
                                 }
                             }
@@ -1392,8 +1403,9 @@ def convert_bpmn_file(
                 stats["subflows_inlined"] += 1
                 prefix = f"{sub_sid}__"
                 for cg in child_stats.get("gaps", []):
+                    cg_sid = cg["step_id"]
                     _record_gap(
-                        f"{prefix}{cg['step_id']}",
+                        f"{prefix}{cg_sid}",
                         cg["category"],
                         cg["severity"],
                         cg["detail"],
@@ -1456,12 +1468,13 @@ def convert_bpmn_file(
                 tgt = tr["targetStepId"]
                 if tgt in visiting:
                     stats["cycles_broken"] += 1
+                    tr_cond = tr.get("condition")
                     _record_gap(
                         curr,
                         "cycle_edge_removed",
                         "error",
                         f"Removed DFS cycle back-edge {curr!r} -> {tgt!r} "
-                        f"(condition={tr.get('condition')!r}).",
+                        f"(condition={tr_cond!r}).",
                     )
                     continue
                 kept_transitions.append(tr)
@@ -1483,12 +1496,13 @@ def convert_bpmn_file(
     stats["orphans_pruned"] = len(pruned)
     for orphan_sid in pruned:
         orphan_step = steps_map.get(orphan_sid, {})
+        orphan_title = orphan_step.get("title", "")
         _record_gap(
             orphan_sid,
             "orphan_subgraph",
             "warning",
             f"Unreachable step {orphan_sid!r} "
-            f"(title={orphan_step.get('title', '')!r}) pruned from active DAG.",
+            f"(title={orphan_title!r}) pruned from active DAG.",
         )
 
     final_steps = [steps_map[sid] for sid in reachable_order if sid in visited]
@@ -1517,7 +1531,8 @@ def convert_bpmn_file(
     stats["gaps"] = gaps
     stats["blocking_gaps"] = sum(1 for g in gaps if g["severity"] == "error")
     stats["undeclared_transition_variables"] = sorted({
-        i.message for i in val.warnings
+        i.message
+        for i in val.warnings
         if i.code == "UNDECLARED_TRANSITION_VARIABLE"
     })
     return workflow_json, stats
@@ -1745,9 +1760,8 @@ def verify_bpmn_conversion(
         raise FileNotFoundError(
             f"Converted workflow directory not found: {converted_dir}")
 
-    wf_files = sorted(
-        p for p in converted_dir.glob("*.json")
-        if p.name != "conversion_report.json")
+    wf_files = sorted(p for p in converted_dir.glob("*.json")
+                      if p.name != "conversion_report.json")
     workflows: list[dict[str, Any]] = []
     labels: list[str] = []
     unresolved_sentinels: list[dict[str, str]] = []
@@ -1778,8 +1792,8 @@ def verify_bpmn_conversion(
                         })
 
     report_path = converted_dir / "conversion_report.json"
-    report_text = (report_path.read_text(encoding="utf-8")
-                   if report_path.exists() else "")
+    report_text = (report_path.read_text(
+        encoding="utf-8") if report_path.exists() else "")
     combined_corpus = "\n".join(converted_text_blobs) + "\n" + report_text
     missing_urls = sorted(
         url for url in source_urls if url not in combined_corpus)

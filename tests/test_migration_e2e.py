@@ -316,8 +316,8 @@ def test_nested_workflow_topological_export_import_and_publish(
     assert id_map.resources[parent_name] == expected_parent
     assert fake_store.published_workflows == [expected_child, expected_parent]
     parent_dst = fake_store.resources[expected_parent]
-    assert (parent_dst["steps"][0]["nestedWorkflow"]["workflow"] ==
-            expected_child)
+    assert (
+        parent_dst["steps"][0]["nestedWorkflow"]["workflow"] == expected_child)
 
 
 def test_standalone_selectors_and_create_new_collision(
@@ -791,8 +791,7 @@ def test_tool_patch_excludes_action_confirmation_and_kb_ignores_search_info(
 
 
 def test_unpublished_workflow_draft_warning_and_etag_preserved_on_patch(
-    fake_store: FakeCloudStore,
-) -> None:
+    fake_store: FakeCloudStore,) -> None:
     fake_store.workflows_allowlisted_projects.add("prod-proj")
     dst = _make_client(fake_store, "prod-proj")
 
@@ -825,17 +824,16 @@ def test_unpublished_workflow_draft_warning_and_etag_preserved_on_patch(
 
     dst.get_workflow = _mock_get_workflow  # type: ignore[method-assign]
 
-    bundle = ConfigBundle(
-        workflows=[{
-            "name": wf_name,
-            "displayName": "Billing Flow",
-            "description": "New desired description",
-            "rootStepId": "end",
-            "steps": [{
-                "id": "end",
-                "type": "END_WORKFLOW"
-            }],
-        }])
+    bundle = ConfigBundle(workflows=[{
+        "name": wf_name,
+        "displayName": "Billing Flow",
+        "description": "New desired description",
+        "rootStepId": "end",
+        "steps": [{
+            "id": "end",
+            "type": "END_WORKFLOW"
+        }],
+    }])
     bundle.manifest.source_project = "prod-proj"
     bundle.manifest.source_location = "us"
 

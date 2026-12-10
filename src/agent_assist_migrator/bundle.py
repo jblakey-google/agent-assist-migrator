@@ -193,8 +193,7 @@ def _load_git_bundle(
     if verify.returncode != 0:
         err_msg = (verify.stderr or "").strip()
         hint = f" ({err_msg})" if err_msg else ""
-        raise ValueError(
-            f"Git ref {ref!r} does not resolve to a commit{hint}.")
+        raise ValueError(f"Git ref {ref!r} does not resolve to a commit{hint}.")
     commit = verify.stdout.strip()
 
     cmd = ["git", "archive", "--format=tar", commit]
@@ -208,8 +207,8 @@ def _load_git_bundle(
     )
     if archive.returncode != 0:
         err_msg = archive.stderr.decode("utf-8", "replace").strip()
-        raise FileNotFoundError(
-            f"Could not read {spec!r} from git: {err_msg or 'unknown error'}")
+        detail = err_msg or "unknown error"
+        raise FileNotFoundError(f"Could not read {spec!r} from git: {detail}")
 
     with tempfile.TemporaryDirectory(prefix="aa_git_bundle_") as tmpdir:
         tmp_root = Path(tmpdir)
@@ -235,7 +234,7 @@ def load_bundle(
     bundle_path: Union[Path, str],
     repo_dir: Optional[Path] = None,
 ) -> ConfigBundle:
-    """Loads a ``ConfigBundle`` from a directory, ``.json`` file, or ``git:<ref>``.
+    """Loads a ``ConfigBundle`` from a dir, ``.json`` file, or ``git:<ref>``.
 
     Args:
         bundle_path: Path to bundle directory, ``.json`` bundle file, or

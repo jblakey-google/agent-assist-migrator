@@ -428,7 +428,7 @@ def _check_readonly_target(
     project_id: str,
     *resource_names: str,
 ) -> None:
-    """Blocks mutating writes to projects/resources in ``AA_MIGRATE_READONLY``."""
+    """Blocks mutating writes to targets in ``AA_MIGRATE_READONLY``."""
     raw = os.environ.get("AA_MIGRATE_READONLY", "").strip()
     if not raw:
         return
@@ -440,8 +440,7 @@ def _check_readonly_target(
         if cand in protected:
             raise PermissionError(
                 f"Target {cand!r} is protected by AA_MIGRATE_READONLY; "
-                "refusing to mutate."
-            )
+                "refusing to mutate.")
 
 
 def _cmd_import(args: argparse.Namespace, build_client: ClientBuilder) -> int:
@@ -843,8 +842,10 @@ def _cmd_migrate_ai_coach(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
-        print(f"Converted {summary['converted_agents']} AI Coach generator(s) "
-              f"-> {args.out} (warnings={summary['total_warnings']})")
+        n_agents = summary["converted_agents"]
+        n_warns = summary["total_warnings"]
+        print(f"Converted {n_agents} AI Coach generator(s) "
+              f"-> {args.out} (warnings={n_warns})")
     return 0
 
 
@@ -857,12 +858,15 @@ def _cmd_convert_bpmn(args: argparse.Namespace) -> int:
             print(json.dumps(result, indent=2))
         else:
             status = "PASSED" if result["passed"] else "FAILED"
-            print(f"BPMN verification {status} ({result['workflow_count']} "
+            n_wfs = result["workflow_count"]
+            n_errs = len(result["validation_errors"])
+            n_warns = len(result["validation_warnings"])
+            n_unres = len(result["unresolved_sentinels"])
+            n_urls = len(result["missing_urls"])
+            print(f"BPMN verification {status} ({n_wfs} "
                   f"workflow(s)) -> {args.verify}")
-            print(f"  errors={len(result['validation_errors'])}, "
-                  f"warnings={len(result['validation_warnings'])}, "
-                  f"unresolved={len(result['unresolved_sentinels'])}, "
-                  f"missing_urls={len(result['missing_urls'])}")
+            print(f"  errors={n_errs}, warnings={n_warns}, "
+                  f"unresolved={n_unres}, missing_urls={n_urls}")
         return 0 if result["passed"] else 1
 
     if args.init_tool_map:
