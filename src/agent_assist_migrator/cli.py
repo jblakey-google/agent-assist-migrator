@@ -745,9 +745,12 @@ def _cmd_workflow_import_batch(
                     "reactiveEnabled": False,
                 })
                 existing_refs.add(tgt)
+        patch_body: dict[str, Any] = {"companionAgentWorkflowSpecs": specs}
+        if ca.get("skillConfigs"):
+            patch_body["skillConfigs"] = ca["skillConfigs"]
         target_client.patch_companion_agent(
             ca.get("name", args.companion_agent),
-            {"companionAgentWorkflowSpecs": specs},
+            patch_body,
             update_mask=["companionAgentWorkflowSpecs"],
         )
 

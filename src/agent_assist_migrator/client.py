@@ -413,6 +413,17 @@ class DialogflowRestClient:
     # Companion Agent Workflows (v2beta1 gated endpoint)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _normalize_version_type(version_type: Optional[str]) -> Optional[str]:
+        if not version_type:
+            return None
+        upper = version_type.strip().upper()
+        if upper in ("LIVE", "VERSION_TYPE_LIVE"):
+            return "COMPANION_AGENT_WORKFLOW_VERSION_TYPE_LIVE"
+        if upper in ("DRAFT", "VERSION_TYPE_DRAFT"):
+            return "COMPANION_AGENT_WORKFLOW_VERSION_TYPE_DRAFT"
+        return version_type
+
     def list_workflows(
         self,
         version_type: Optional[str] = None,
@@ -420,8 +431,9 @@ class DialogflowRestClient:
     ) -> list[dict[str, Any]]:
         """Lists CompanionAgentWorkflows in ``parent``."""
         params: dict[str, str] = {}
-        if version_type:
-            params["versionType"] = version_type
+        norm_vt = self._normalize_version_type(version_type)
+        if norm_vt:
+            params["versionType"] = norm_vt
         if expand_nested_workflows:
             params["expandNestedWorkflows"] = "true"
         return self._list_paginated(
@@ -439,8 +451,9 @@ class DialogflowRestClient:
         """Retrieves a single CompanionAgentWorkflow."""
         wf_id = name_or_id.split("/")[-1]
         params: dict[str, str] = {}
-        if version_type:
-            params["versionType"] = version_type
+        norm_vt = self._normalize_version_type(version_type)
+        if norm_vt:
+            params["versionType"] = norm_vt
         if expand_nested_workflows:
             params["expandNestedWorkflows"] = "true"
         return self.request(

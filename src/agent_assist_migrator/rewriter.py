@@ -243,9 +243,9 @@ def extract_nested_workflow_refs(workflow: dict[str, Any]) -> set[str]:
             continue
         nested = (step.get("nestedWorkflow") or step.get("nested_workflow"))
         if isinstance(nested, dict):
-            child = (nested.get("workflow") or
-                     nested.get("companionAgentWorkflow") or
-                     nested.get("companion_agent_workflow"))
+            child = (nested.get("companionAgentWorkflow") or
+                     nested.get("companion_agent_workflow") or
+                     nested.get("workflow"))
             if isinstance(child, str) and child:
                 refs.add(child)
     for _, val in _walk_strings(workflow.get("steps", [])):

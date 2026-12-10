@@ -165,7 +165,7 @@ Delegates to another published workflow (`actions` must be empty).
   "type": "NESTED_WORKFLOW",
   "title": "Run Standard Wrap-Up",
   "nestedWorkflow": {
-    "workflow": "projects/PROJECT_ID/locations/global/companionAgentWorkflows/wrapup-subflow"
+    "companionAgentWorkflow": "projects/PROJECT_ID/locations/global/companionAgentWorkflows/wrapup-subflow"
   },
   "transitions": [{"targetStepId": "step_done"}]
 }

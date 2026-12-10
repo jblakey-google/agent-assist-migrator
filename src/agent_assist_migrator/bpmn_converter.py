@@ -913,7 +913,7 @@ def convert_bpmn_file(
                     "type": "NESTED_WORKFLOW",
                     "title": t_name[:80],
                     "nestedWorkflow": {
-                        "workflow": (
+                        "companionAgentWorkflow": (
                             f"projects/{project_id}/locations/{location}/"
                             f"companionAgentWorkflows/{linked_meta.workflow_id}"
                         ),

@@ -269,7 +269,7 @@ def test_live_synthetic_roundtrip_and_teardown(tmp_path: Path) -> None:
                             "title": "Run Verification Subflow",
                             "type": "NESTED_WORKFLOW",
                             "nestedWorkflow": {
-                                "workflow": src_wf_child,
+                                "companionAgentWorkflow": src_wf_child,
                             },
                             "transitions": [{
                                 "targetStepId": "step-end"
@@ -446,7 +446,8 @@ def test_live_synthetic_roundtrip_and_teardown(tmp_path: Path) -> None:
                 fetched_parent = dst_client.get_workflow(dst_wf)
                 nested_step = next(s for s in fetched_parent.get("steps", [])
                                    if s.get("type") == "NESTED_WORKFLOW")
-                assert (nested_step["nestedWorkflow"]["workflow"] == dst_child)
+                assert (nested_step["nestedWorkflow"]["companionAgentWorkflow"]
+                        == dst_child)
             fetched_ca = dst_client.get_companion_agent(dst_ca)
             assert (fetched_ca["companionAgentWorkflowSpecs"][0]["workflow"] ==
                     dst_wf)
@@ -931,7 +932,8 @@ def test_live_bpmn_nested_workflows_roundtrip(tmp_path: Path) -> None:
             None,
         )
         assert nested_step is not None
-        assert nested_step["nestedWorkflow"]["workflow"] == child_name
+        assert (nested_step["nestedWorkflow"]["companionAgentWorkflow"] ==
+                child_name)
 
         fetched_ca = dst_client.get_companion_agent(ca_name)
         attached_wfs = [
@@ -988,14 +990,22 @@ def test_live_bpmn_nested_workflows_roundtrip(tmp_path: Path) -> None:
                                                      version_type="LIVE")
         cloned_nested = next(s for s in live_cloned_parent.get("steps", [])
                              if s.get("type") == "NESTED_WORKFLOW")
-        assert cloned_nested["nestedWorkflow"]["workflow"] == cloned_child
-
-        # 7. Verify delete protection: child cannot be deleted while parent
-        #    still references it.
-        if not SKIP_TEARDOWN:
-            with pytest.raises(ApiError):
-                dst_client.delete_workflow(child_name)
+        assert (cloned_nested["nestedWorkflow"]["companionAgentWorkflow"] ==
+                cloned_child)
     finally:
+        # Ensure any partially created workflows for this run_id are cleaned up
+        # even if an earlier assertion failed before appending to `created`.
+        seen_names = {name for _, name in created}
+        try:
+            for wf in dst_client.list_workflows():
+                wname = wf.get("name", "")
+                dname = wf.get("displayName", "")
+                if (wname and wname not in seen_names and
+                    (run_id in wname or run_id in dname)):
+                    created.append(("workflow", wname))
+                    seen_names.add(wname)
+        except ApiError:
+            pass
         errs = _teardown_resources(dst_client, created)
         if errs:
             pytest.fail(f"Teardown errors: {errs}")

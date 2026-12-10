@@ -285,7 +285,7 @@ def test_nested_workflow_topological_export_import_and_publish(
                 "id": "call_child",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "workflow": child_name
+                    "companionAgentWorkflow": child_name
                 },
                 "transitions": [{
                     "targetStepId": "done"
@@ -316,8 +316,8 @@ def test_nested_workflow_topological_export_import_and_publish(
     assert id_map.resources[parent_name] == expected_parent
     assert fake_store.published_workflows == [expected_child, expected_parent]
     parent_dst = fake_store.resources[expected_parent]
-    assert (
-        parent_dst["steps"][0]["nestedWorkflow"]["workflow"] == expected_child)
+    assert (parent_dst["steps"][0]["nestedWorkflow"]["companionAgentWorkflow"]
+            == expected_child)
 
 
 def test_standalone_selectors_and_create_new_collision(
@@ -599,7 +599,7 @@ def test_unpublished_skipped_child_and_cli_rollback(
                 "id": "c",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "workflow": child_name
+                    "companionAgentWorkflow": child_name
                 },
                 "transitions": [{
                     "targetStepId": "end"

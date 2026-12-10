@@ -828,22 +828,22 @@ def validate_workflow(
             )
 
         if stype == "NESTED_WORKFLOW":
-            canonical_wf = (_pick(nested, "workflow") if isinstance(
-                nested, dict) else None)
-            legacy_wf = (_pick(nested, "companionAgentWorkflow",
-                               "companion_agent_workflow") if isinstance(
-                                   nested, dict) else None)
-            if legacy_wf and not canonical_wf:
+            canonical_wf = (_pick(nested, "companionAgentWorkflow",
+                                  "companion_agent_workflow") if isinstance(
+                                      nested, dict) else None)
+            alt_wf = (_pick(nested, "workflow")
+                      if isinstance(nested, dict) else None)
+            if alt_wf and not canonical_wf:
                 _add(
                     issues,
                     "error",
                     "INVALID_NESTED_WORKFLOW_FIELD",
-                    "Use 'nestedWorkflow.workflow' instead of "
-                    "'companionAgentWorkflow' per v2beta1 proto.",
+                    "Use 'nestedWorkflow.companionAgentWorkflow' instead of "
+                    "'workflow' per live v2beta1 proto.",
                     wf_label,
                     sid,
                 )
-            target_wf = canonical_wf or legacy_wf
+            target_wf = canonical_wf or alt_wf
             target_match = (_WORKFLOW_RESOURCE_RE.match(str(target_wf))
                             if target_wf else None)
             if not target_wf or not target_match:
@@ -1014,8 +1014,8 @@ def validate_workflow_batch(
                 continue
             nested = _pick(step, "nestedWorkflow", "nested_workflow")
             if isinstance(nested, dict):
-                child = _pick(nested, "workflow", "companionAgentWorkflow",
-                              "companion_agent_workflow")
+                child = _pick(nested, "companionAgentWorkflow",
+                              "companion_agent_workflow", "workflow")
                 if isinstance(child, str) and child:
                     children.add(child)
         nested_children[wf_name or lbl] = children

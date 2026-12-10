@@ -169,7 +169,7 @@ def test_validate_batch_multi_level_nesting_and_cap() -> None:
                 "id": "call_gc",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "workflow": grandchild["name"]
+                    "companionAgentWorkflow": grandchild["name"]
                 },
                 "transitions": [{
                     "targetStepId": "done"
@@ -193,7 +193,7 @@ def test_validate_batch_multi_level_nesting_and_cap() -> None:
                 "id": "call_c",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "workflow": child["name"]
+                    "companionAgentWorkflow": child["name"]
                 },
                 "transitions": [{
                     "targetStepId": "done"
@@ -238,7 +238,7 @@ def test_cli_workflow_validate_and_import_batch(
                 "id": "call_sub",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "workflow":
+                    "companionAgentWorkflow":
                         "projects/src/locations/us/companionAgentWorkflows/wf-sub"
                 },
                 "transitions": [{
@@ -671,7 +671,7 @@ def test_validate_nested_workflow_proto_and_child_constraints(
                 "id": "s_legacy",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "companionAgentWorkflow":
+                    "workflow":
                         "projects/p/locations/eu/companionAgentWorkflows/wf-eu"
                 },
                 "transitions": [{
@@ -682,7 +682,7 @@ def test_validate_nested_workflow_proto_and_child_constraints(
                 "id": "s_non_nested",
                 "type": "INFORMATIONAL_MESSAGE",
                 "nestedWorkflow": {
-                    "workflow": empty_child["name"]
+                    "companionAgentWorkflow": empty_child["name"]
                 },
                 "actions": [{
                     "humanAgentAction": {
@@ -701,7 +701,7 @@ def test_validate_nested_workflow_proto_and_child_constraints(
                 "id": "s_child1",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "workflow": empty_child["name"]
+                    "companionAgentWorkflow": empty_child["name"]
                 },
                 "transitions": [{
                     "targetStepId": "s_child2"
@@ -711,7 +711,7 @@ def test_validate_nested_workflow_proto_and_child_constraints(
                 "id": "s_child2",
                 "type": "NESTED_WORKFLOW",
                 "nestedWorkflow": {
-                    "workflow": empty_child["name"]
+                    "companionAgentWorkflow": empty_child["name"]
                 },
             },
         ],
