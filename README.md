@@ -38,19 +38,19 @@ uv run agent-assist-migrator --help
 
 ### Install as an AI Agent Skill (Jetski, Gemini, Claude Code, Codex, etc.)
 
-This repo ships a standalone, agent-agnostic skill at [skills/agent-assist-migrator/SKILL.md](skills/agent-assist-migrator/SKILL.md) with an installer script:
+The CLI bundles an agent-agnostic skill ([skills/agent-assist-migrator/SKILL.md](skills/agent-assist-migrator/SKILL.md)) you can install in one command without cloning:
 
 ```bash
-# Install into all detected agent skill directories (~/.gemini/config/skills, ~/.claude/skills, ~/.codex/skills)
-./scripts/install-skill.sh
+# One-liner via uvx (installs into all detected agent skill directories)
+uvx --from git+https://github.com/jblakey-google/agent-assist-migrator agent-assist-migrator install-skill
 
-# Or target a specific agent / project-local skills folder (use --symlink for live dev edits)
-./scripts/install-skill.sh --jetski --symlink
-./scripts/install-skill.sh --claude
-./scripts/install-skill.sh --target ./.agents/skills
+# Or target a specific agent / project-local skills folder (use --symlink from a local checkout)
+agent-assist-migrator install-skill --jetski
+agent-assist-migrator install-skill --claude
+agent-assist-migrator install-skill --target ./.agents/skills
 
 # Uninstall
-./scripts/install-skill.sh --uninstall --jetski
+agent-assist-migrator install-skill --uninstall --jetski
 ```
 
 **Permissions**: Caller credentials require read access on the source project (`roles/dialogflow.reader`, `roles/ces.viewer` if exporting CES apps) and write access on the destination project (`roles/dialogflow.admin`, `roles/ces.admin`, and read/write on target Pub/Sub topics).

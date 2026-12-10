@@ -46,6 +46,10 @@ from agent_assist_migrator.rewriter import (
     extract_nested_workflow_refs,
     get_display_name,
 )
+from agent_assist_migrator.skill_installer import (
+    install_skill,
+    resolve_target_roots,
+)
 from agent_assist_migrator.workflow_validator import (
     validate_workflow_batch,
     WorkflowValidationReport,
@@ -833,6 +837,38 @@ def _cmd_rollback(args: argparse.Namespace, build_client: ClientBuilder) -> int:
     return 0
 
 
+def _cmd_install_skill(args: argparse.Namespace) -> int:
+    """Handles ``aa-migrate install-skill``."""
+    roots = resolve_target_roots(
+        jetski=args.jetski,
+        claude=args.claude,
+        codex=args.codex,
+        targets=args.target,
+        install_all=args.all,
+    )
+    results = install_skill(
+        roots,
+        symlink=args.symlink,
+        uninstall=args.uninstall,
+    )
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        for item in results:
+            action = item["action"]
+            path = item["path"]
+            if action == "symlinked":
+                src = item["source"]
+                print(f"Symlinked {path} -> {src}")
+            elif action == "installed":
+                print(f"Installed {path}")
+            elif action == "removed":
+                print(f"Removed {path}")
+            else:
+                print(f"Not installed: {path}")
+    return 0
+
+
 def _cmd_migrate_ai_coach(args: argparse.Namespace) -> int:
     """Handles ``aa-migrate migrate-ai-coach``."""
     summary = migrate_ai_coach_bundle(
@@ -1299,6 +1335,51 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_coach.add_argument("--json", action="store_true")
 
+    # install-skill
+    p_skill = sub.add_parser(
+        "install-skill",
+        help="Install or uninstall the bundled agent-agnostic SKILL.md",
+    )
+    p_skill.add_argument(
+        "--jetski",
+        "--gemini",
+        dest="jetski",
+        action="store_true",
+        help="Install to ~/.gemini/config/skills/agent-assist-migrator",
+    )
+    p_skill.add_argument(
+        "--claude",
+        action="store_true",
+        help="Install to ~/.claude/skills/agent-assist-migrator",
+    )
+    p_skill.add_argument(
+        "--codex",
+        action="store_true",
+        help="Install to ~/.codex/skills/agent-assist-migrator",
+    )
+    p_skill.add_argument(
+        "--target",
+        action="append",
+        default=[],
+        help="Custom skills root dir (repeatable, e.g. ./.agents/skills)",
+    )
+    p_skill.add_argument(
+        "--all",
+        action="store_true",
+        help="Install to all detected agent skill directories",
+    )
+    p_skill.add_argument(
+        "--symlink",
+        action="store_true",
+        help="Symlink from a local source checkout instead of copying",
+    )
+    p_skill.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove installed skill from selected target(s)",
+    )
+    p_skill.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -1335,6 +1416,8 @@ def main(
             return _cmd_convert_bpmn(args)
         if args.command == "migrate-ai-coach":
             return _cmd_migrate_ai_coach(args)
+        if args.command == "install-skill":
+            return _cmd_install_skill(args)
         parser.error(f"Unknown command: {args.command}")
         return 2
     except (AuthError, ApiError, FileNotFoundError, PermissionError,

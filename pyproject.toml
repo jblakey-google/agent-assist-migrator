@@ -39,6 +39,9 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_assist_migrator"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"skills/agent-assist-migrator/SKILL.md" = "agent_assist_migrator/skill_data/SKILL.md"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

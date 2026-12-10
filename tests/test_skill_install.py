@@ -1,17 +1,22 @@
-"""Tests for the installable agent-agnostic SKILL.md and installer script."""
+"""Tests for the bundled agent-agnostic SKILL.md and ``install-skill`` CLI."""
 
 from __future__ import annotations
 
 from pathlib import Path
-import subprocess
+
+from agent_assist_migrator.cli import main
+from agent_assist_migrator.skill_installer import (
+    load_skill_markdown,
+    resolve_target_roots,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_MD = REPO_ROOT / "skills" / "agent-assist-migrator" / "SKILL.md"
-INSTALL_SH = REPO_ROOT / "scripts" / "install-skill.sh"
 
 
 def test_skill_markdown_has_valid_frontmatter() -> None:
-    text = SKILL_MD.read_text(encoding="utf-8")
+    text = load_skill_markdown()
+    assert text == SKILL_MD.read_text(encoding="utf-8")
     assert text.startswith("---\n")
     parts = text.split("---\n", 2)
     assert len(parts) == 3
@@ -25,44 +30,35 @@ def test_skill_markdown_has_valid_frontmatter() -> None:
     assert "AA_MIGRATE_READONLY" in body
 
 
-def test_install_skill_script_copy_symlink_and_uninstall(
-    tmp_path: Path,) -> None:
+def test_cli_install_skill_copy_symlink_and_uninstall(tmp_path: Path) -> None:
     target_dir = tmp_path / "agent_skills"
+    installed = target_dir / "agent-assist-migrator"
 
     # Copy install
-    res = subprocess.run(
-        ["bash", str(INSTALL_SH), "--target",
-         str(target_dir), "--copy"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    installed = target_dir / "agent-assist-migrator"
+    assert main(["install-skill", "--target", str(target_dir)]) == 0
     assert installed.is_dir() and not installed.is_symlink()
     assert (installed / "SKILL.md").is_file()
-    assert "Installed" in res.stdout
 
     # Symlink install replaces copy cleanly
-    res_sym = subprocess.run(
-        ["bash",
-         str(INSTALL_SH), "--target",
-         str(target_dir), "--symlink"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    assert main(["install-skill", "--target",
+                 str(target_dir), "--symlink"]) == 0
     assert installed.is_symlink()
     assert (installed / "SKILL.md").is_file()
-    assert "Symlinked" in res_sym.stdout
 
     # Uninstall removes it cleanly
-    res_rm = subprocess.run(
-        ["bash",
-         str(INSTALL_SH), "--target",
-         str(target_dir), "--uninstall"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    assert main(["install-skill", "--target",
+                 str(target_dir), "--uninstall"]) == 0
     assert not installed.exists() and not installed.is_symlink()
-    assert "Removed" in res_rm.stdout
+
+    # Target resolution for --jetski / --claude / --codex
+    roots = resolve_target_roots(
+        jetski=True,
+        claude=True,
+        codex=True,
+        home=tmp_path,
+    )
+    assert roots == [
+        tmp_path / ".gemini" / "config" / "skills",
+        tmp_path / ".claude" / "skills",
+        tmp_path / ".codex" / "skills",
+    ]
